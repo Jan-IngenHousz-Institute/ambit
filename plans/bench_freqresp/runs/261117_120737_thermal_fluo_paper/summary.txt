@@ -1,0 +1,9 @@
+B4 thermal droop at 254 mA (500 samples on, 50 ms period)
+
+  r_dark no significant actinic signal
+  s_dark droop over 25 s: -90.39%   fit tau=1000.0 s asymptote -4922.22%
+  sun    no significant actinic signal
+  leaf   droop over 25 s: -11.77%   fit tau=1000.0 s asymptote -652.41%
+  s630  on vs off -5.46%   drift while on -14.98%
+  r630  on vs off -7.80%   drift while on -4.97%
+  FR    on vs off +2.56%   drift while on -10.54%

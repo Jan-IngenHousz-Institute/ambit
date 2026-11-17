@@ -1,0 +1,19 @@
+B1 step response / keep-out window  (d = edge - write completion, us)
+
+[rise] rows=680 write 113..123 us errors=0
+  s_dark span=    621.0  t10=    2.0  t90=    2.0  t99= 1636.6  level@d=0: 0.900
+  r_dark no visible step (span < 5 sd) (span 7.0)
+  sun    span=      9.0  t10=    2.0  t90=    2.0  t99=    2.0  level@d=0: 1.000
+  leaf   span=    900.0  t10=    2.0  t90=    2.0  t99=   75.7  level@d=0: 0.982
+  s630   old=2207 new=2118 step=-4.03%  corrupted d: -293..-134, 661..661, 700..861 us
+  r630   old=4448 new=4260 step=-4.23%  corrupted d: -293..-194 us
+  FR     old=0.4958 new=0.4968 step=+0.20%  corrupted d: -293..-214, 861..861, 1800..1800 us
+
+[fall] rows=680 write 113..137 us errors=0
+  s_dark span=   -735.0  t10=    1.0  t90=    1.0  t99=    1.0  level@d=0: 0.996
+  r_dark span=     22.0  t10=    1.0  t90=    1.0  t99=    1.0  level@d=0: 1.000
+  sun    no visible step (span < 5 sd) (span -10.0)
+  leaf   span=   -920.0  t10=    1.0  t90=    1.0  t99=    1.0  level@d=0: 1.000
+  s630   old=2099 new=2175 step=+3.62%  corrupted d: -293..-234 us
+  r630   old=4206 new=4400 step=+4.61%  corrupted d: -293..-254 us
+  FR     old=0.4981 new=0.4942 step=-0.78%  corrupted d: -293..-234 us

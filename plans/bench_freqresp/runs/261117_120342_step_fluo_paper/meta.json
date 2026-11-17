@@ -1,0 +1,68 @@
+{
+  "check": "step",
+  "target": "fluo_paper",
+  "started": "2026-11-17 12:03:42",
+  "port": "COM14",
+  "device": "AmbitV003",
+  "fw": "1.4.0-dirty",
+  "args": {
+    "port": "COM14",
+    "out": null,
+    "check": "step",
+    "target": "fluo_paper",
+    "lo": 0,
+    "hi": 255,
+    "d_start": -700,
+    "d_end": 2000,
+    "d_step": 20,
+    "reps": 5,
+    "rest_ms": 5,
+    "only": null
+  },
+  "runs": {
+    "rise": {
+      "cmd": "tastep,0,255,-700,20,136,5,5",
+      "verb": "tastep",
+      "headers": {
+        "lo": 0,
+        "hi": 255,
+        "lo_mA": 0,
+        "hi_mA": 254,
+        "d_start_us": -700,
+        "d_step_us": 20,
+        "n_steps": 136,
+        "reps": 5,
+        "rest_ms": 5,
+        "rows": 680,
+        "got": 680,
+        "rc": 0,
+        "n": 1361,
+        "errors": 0,
+        "write_min_us": 113,
+        "write_max_us": 123
+      }
+    },
+    "fall": {
+      "cmd": "tastep,255,0,-700,20,136,5,5",
+      "verb": "tastep",
+      "headers": {
+        "lo": 255,
+        "hi": 0,
+        "lo_mA": 254,
+        "hi_mA": 0,
+        "d_start_us": -700,
+        "d_step_us": 20,
+        "n_steps": 136,
+        "reps": 5,
+        "rest_ms": 5,
+        "rows": 680,
+        "got": 680,
+        "rc": 0,
+        "n": 1361,
+        "errors": 0,
+        "write_min_us": 113,
+        "write_max_us": 137
+      }
+    }
+  }
+}

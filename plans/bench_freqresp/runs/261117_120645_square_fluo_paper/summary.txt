@@ -1,0 +1,19 @@
+B3 square wave: fold-averaged response per square period
+
+[sq_1hz] cycles=4 table_ok=True write_max=147 us w_us=[1020, 1061] guard_late=0 max_late=6 us quiet=2
+  s630  hi vs lo -4.31%   first sample after up +2.6 SEM, after down -0.7 SEM
+  r630  hi vs lo -5.18%   first sample after up +8.5 SEM, after down -4.6 SEM
+  FR    hi vs lo +0.92%   first sample after up -4.8 SEM, after down +3.4 SEM
+[sq_10hz] cycles=19 table_ok=True write_max=148 us w_us=[1015, 1065] guard_late=0 max_late=7 us quiet=2
+  s630  hi vs lo -4.23%   first sample after up +2.8 SEM, after down -0.4 SEM
+  r630  hi vs lo -4.78%   first sample after up +7.6 SEM, after down -5.5 SEM
+  FR    hi vs lo +0.58%   first sample after up -3.4 SEM, after down +4.1 SEM
+[sq_100hz] cycles=99 table_ok=True write_max=136 us w_us=[650, 677] guard_late=0 max_late=1 us quiet=1
+  s630  hi vs lo -4.15%   first sample after up +1.2 SEM, after down +0.9 SEM
+  r630  hi vs lo -4.52%   first sample after up +12.5 SEM, after down -9.4 SEM
+  FR    hi vs lo +0.39%   first sample after up -6.5 SEM, after down +6.3 SEM
+
+write control (128 mA both, writes vs none): sd ratio and mean shift
+  s630  sd(writes)/sd(none) = 0.997   mean shift -0.27%
+  r630  sd(writes)/sd(none) = 1.005   mean shift -0.06%
+  FR    sd(writes)/sd(none) = 0.991   mean shift -0.21%

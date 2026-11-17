@@ -1,0 +1,42 @@
+{
+  "check": "thermal",
+  "target": "fluo_paper",
+  "started": "2026-11-17 12:07:37",
+  "port": "COM14",
+  "device": "AmbitV003",
+  "fw": "1.4.0-dirty",
+  "args": {
+    "port": "COM14",
+    "out": null,
+    "check": "thermal",
+    "target": "fluo_paper",
+    "hi": 255,
+    "half": 500,
+    "period_us": 50000
+  },
+  "runs": {
+    "thermal": {
+      "cmd": "tamod,0,255,500,1500,50000,0",
+      "verb": "tamod",
+      "headers": {
+        "lo": 0,
+        "hi": 255,
+        "lo_mA": 0,
+        "hi_mA": 254,
+        "half": 500,
+        "N": 1500,
+        "got": 1500,
+        "period_us": 50000,
+        "wdelay_us": 0,
+        "quiet": 2,
+        "rc": 0,
+        "n": 3,
+        "errors": 0,
+        "write_min_us": 116,
+        "write_max_us": 148,
+        "guard_late": 0,
+        "max_late_us": 6
+      }
+    }
+  }
+}
