@@ -3,7 +3,8 @@
 > Status (2026-11-17): **implemented and hardware-tested** on AmbitV003 against a fluorescent
 > reference paper (office, low ambient). Bench checks B1–B4 run with the diag verbs; the shipped
 > verbs `fwav` / `frun` / `fdump` pass a 34-point acceptance test on the release image; the
-> notebook `notebooks/fluo_freq_response.ipynb` (square, sine, multisine, chirps, stepped sweep)
+> notebook `notebooks/fluo_freq_response.ipynb` (square, sine, multisine, chirps, stepped sweep;
+> helpers in `notebooks/helper_ambit_frequency.py`, incl. `sine_plan()` for the sine limits)
 > executes end to end on the device. Binary (Ambyte) path and router untouched.
 
 ## 1. What the branch does
@@ -83,7 +84,7 @@ table; no diag verbs in the release image. F scatter 0.25–0.44 % per sample on
 ## 6. Build
 
 ```powershell
-cd C:\Users\LudovicoCaracciolo\Documents\Git-repo\ambit-freqresp
+cd C:\Users\LudovicoCaracciolo\Documents\Git-repo\ambit   # branch feat/fluo-freq-response
 # release image (fwav / frun / fdump)
 $env:PLATFORMIO_BUILD_DIR = "$env:LOCALAPPDATA\pio_build\ambit_freqresp_rel"; pio run -t upload
 # bench image (+ tamod / tastep / tasq): add the flag, separate build dir
