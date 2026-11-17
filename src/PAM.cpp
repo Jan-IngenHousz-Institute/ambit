@@ -3,6 +3,7 @@
 #include "trace_v3.h"
 
 #include <esp_rom_crc.h>
+#include <Wire.h>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -1655,6 +1656,372 @@ cleanup:
 }
 
 
+// ═════════════════════════════════════════════════════════════════════════════
+// Actinic modulation — frequency response of fluorescence (plans/FREQ_RESPONSE_BENCH.md)
+// ═════════════════════════════════════════════════════════════════════════════
+// FAST PATH (from feat/chop-gaps). Adafruit setLEDCurrent()/enableLED() cost ≈8 I2C
+// transfers each (bank select, read-modify-writes, bank restore), ≈0.6 ms. Holding
+// CFG0.REG_BANK=1 for the whole run makes a level change ONE write of the LED register
+// (0x74: bit 7 LED_ACT, bits 6:0 drive, I = 4 + 2·drive mA), ≈70 µs at 400 kHz. With
+// REG_BANK=1 the registers at 0x80+ (spectral data, status) are unreachable, so every
+// exit restores CFG0. LED_ACT drives the LDR pin only while CONFIG(0x70).LED_SEL is set;
+// act_fast_begin() sets it with a raw write after forcing the LED off, so arming never
+// flashes the leaf. Nothing else may use the I2C bus while the bank is held (the in-run
+// MLX resample of run_arr_trigger has no equivalent here).
+// LEVELS follow the protocol actinic byte: 0..3 = off, 4..255 mA in 2 mA steps
+// (255 -> drive 125 = 254 mA). The register reaches 258 mA; nothing here goes beyond what
+// a protocol line can already command.
+static constexpr uint8_t  kActAddr          = 0x39;     // ADDR_I2C_AS7341
+static constexpr uint8_t  kActRegConfig     = 0x70;     // LED_SEL bit 3 (bank 1)
+static constexpr uint8_t  kActRegLed        = 0x74;     // LED_ACT bit 7, LED_DRIVE bits 6:0 (bank 1)
+static constexpr uint8_t  kActRegCfg0       = 0xA9;     // REG_BANK bit 4
+static constexpr uint8_t  kActBankBit       = 0x10;
+static constexpr uint8_t  kActLedSel        = 0x08;
+static constexpr uint8_t  kActLedAct        = 0x80;
+static constexpr uint16_t kActMaxMa         = 255;
+
+struct act_fast_stats_t {
+  uint32_t writes = 0;          // LED level writes (act_set)
+  uint32_t errors = 0;          // first attempts that failed (NACK / bus error)
+  uint32_t write_min_us = 0;    // one level write, start -> STOP done (a retry included)
+  uint32_t write_max_us = 0;
+};
+static act_fast_stats_t g_act;
+static bool    g_act_bank_held = false;
+static uint8_t g_act_cfg0      = 0;     // CFG0 as found, REG_BANK cleared
+
+static bool act_reg_write(uint8_t reg, uint8_t value){
+  Wire.beginTransmission(kActAddr);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+static bool act_reg_read(uint8_t reg, uint8_t* value){
+  Wire.beginTransmission(kActAddr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t) kActAddr, (uint8_t) 1) != 1) return false;
+  *value = (uint8_t) Wire.read();
+  return true;
+}
+
+static inline uint8_t act_led_byte(uint16_t ma){
+  if (ma <= 3) return 0;                                   // LED_ACT clear: off
+  if (ma > kActMaxMa) ma = kActMaxMa;
+  return (uint8_t)(kActLedAct | ((ma - 4) / 2));
+}
+
+static inline uint16_t act_actual_ma(uint16_t ma){
+  const uint8_t b = act_led_byte(ma);
+  return (b & kActLedAct) ? (uint16_t)(4 + 2 * (b & 0x7F)) : 0;
+}
+
+// One level change = one I2C transfer, with one retry on a bus error (never leave the LED
+// at the wrong level for a whole period). *t_done = end of the transfer, i.e. when the
+// register latched (the STOP condition).
+static bool act_set(uint16_t ma, int64_t* t_done){
+  const uint8_t v = act_led_byte(ma);
+  const int64_t t0 = esp_timer_get_time();
+  bool ok = act_reg_write(kActRegLed, v);
+  if (!ok){ g_act.errors++; ok = act_reg_write(kActRegLed, v); }
+  const int64_t t1 = esp_timer_get_time();
+  const uint32_t took = (uint32_t)(t1 - t0);
+  if (g_act.writes == 0 || took < g_act.write_min_us) g_act.write_min_us = took;
+  if (took > g_act.write_max_us) g_act.write_max_us = took;
+  g_act.writes++;
+  if (t_done) *t_done = t1;
+  return ok;
+}
+
+// LED off, CFG0 restored, then the Adafruit helpers, so LED_SEL / LED_ACT / drive end up
+// exactly as AS_LED_OFF() + AS_LED_Current(0) leave them for the next protocol. Their
+// setBank() is a read-modify-write of CFG0, so it also clears a REG_BANK the two raw
+// restores failed to clear. Idempotent.
+// leave_on: restore the bank only and keep the LED at its last level (consecutive runs of a
+// frequency sweep must not put the leaf in the dark between frequency points). The Adafruit
+// view then matches a protocol line with led_persist; the next run or line takes over.
+static void act_fast_end(bool leave_on = false){
+  if (g_act_bank_held){
+    if (!leave_on) act_reg_write(kActRegLed, 0);
+    if (!act_reg_write(kActRegCfg0, g_act_cfg0)) act_reg_write(kActRegCfg0, g_act_cfg0);
+  }
+  if (!leave_on){
+    AS_LED_OFF();
+    AS_LED_Current(0);
+  }
+  g_act_bank_held = false;
+}
+
+// REG_BANK=1, LED register set to `initial_ma` (0 = off), then LED_SEL=1: the LED never
+// shows any level but the first one asked for, and a persisted sweep goes straight from the
+// previous run's last level to this run's first. False (bus restored) if the AS7341 is absent.
+static bool act_fast_begin(uint16_t initial_ma = 0){
+  g_act = act_fast_stats_t();
+  g_act_bank_held = false;
+  if (!as7341_setup) check_AS7341();
+  if (!as7341_setup) return false;
+  uint8_t cfg0 = 0, config = 0;
+  if (!act_reg_read(kActRegCfg0, &cfg0)) return false;
+  g_act_cfg0 = (uint8_t)(cfg0 & ~kActBankBit);
+  if (!act_reg_write(kActRegCfg0, (uint8_t)(cfg0 | kActBankBit))) return false;
+  g_act_bank_held = true;
+  if (!act_reg_write(kActRegLed, act_led_byte(initial_ma)) ||
+      !act_reg_read(kActRegConfig, &config) ||
+      !act_reg_write(kActRegConfig, (uint8_t)(config | kActLedSel))){
+    act_fast_end();
+    return false;
+  }
+  return true;
+}
+
+// Production optics (conf_slow_FR_1) with `num_ts` slots — 2 = a type-2 line (sun, leaf,
+// s_dark, s_lit, r_dark, r_lit), 3 = type-1 (+ s730, r730) — EXT_SYNC armed, and
+// kTrigWarmupSequences discarded sequences (the first readouts after arming settle,
+// DETERMINISTIC_ADPD §8 item 1.1). The actinic stays at whatever the caller set.
+static bool act_adpd_arm(uint8_t num_ts, uint8_t readout){
+  adpd.STOP();
+  conf_slow_FR_1();
+  adpd.num_ts(num_ts);
+  ambit_boot_gesture_pause();          // LED edges near 100 Hz spoof the BOOT reset gesture
+  trig_arm_ext_sync();
+  adpd.clear_fifo();
+  adpd.run_freq(g_trig_park_hz);
+  adpd.RUN();
+  delay(kTrigArmSettleMs);
+  g_trig_quiet_mode = TRIG_QUIET_BUSY;
+  uint32_t ret[8];
+  int64_t t = 0;
+  uint16_t c = 0;
+  for (uint8_t w = 0; w < kTrigWarmupSequences; w++){
+    if (!trig_fire_and_wait((uint8_t)(readout * 3), &t, &c)) return false;
+    if (adpd.readfifo_block(readout, 3, ret) != jii::adpd6000::kOk) return false;
+    while (esp_timer_get_time() - t < 2000) { }
+  }
+  return true;
+}
+
+// Every exit after act_adpd_arm(): EXT_SYNC off (a leftover EXT_SYNC_EN breaks the next
+// free-run arrun), gesture back, adpd_mode dirty so the next array run re-applies
+// conf_slow_FR_1 instead of trusting this run's num_ts and parked period.
+static void act_adpd_teardown(void){
+  trig_disarm_ext_sync();
+  adpd_mode = ADPD_CONFIG_MODE::MPF_MODE;
+  ambit_boot_gesture_resume();
+  g_trig_quiet_mode = TRIG_QUIET_BUSY;
+}
+
+// ── fmod: play a host table of actinic levels, one level per EXT_SYNC sample ──────────
+// THE CARRIER IS THE TABLE. Sample k is acquired with the actinic at table[k]: a level only
+// changes between sequences — ONE register write after sample k's read-out, completed
+// kFmodGuardUs before sample k+1's edge — so the light is steady through every sequence and
+// the ADPD's own dark/lit subtraction stays clean. Writes happen only where the LED
+// register value changes: a square costs two per period, a sine about one per sample.
+// FIXED GRID. Edge k is planned at t0 + k·period (not paced from the previous edge, as
+// run_arr_trigger does), so lateness never accumulates and the table's frequency is the
+// ESP crystal's; late_us records each edge's offset from its slot.
+// MEMORY. Table (1 B) + raw (6 or 8 words) + late + write time per sample: ≤ 82 KB at
+// 1999 samples, held until the next table upload so the adapter can print it again.
+// Bench B1 (AmbitV003, fluorescent paper, 2026-11-17): the light follows a write within the
+// first sample after it (d >= 0 is clean), a write that completes 134-293 µs after an edge
+// corrupts that sample's slot B by up to ±80 %, and one write takes 113-148 µs. A write
+// issued after the read-out (≥ 410 µs) is therefore always outside the sensitive window.
+static constexpr uint32_t kFmodMinPeriodUs   = 750;        // BUSY band: sequence + read-out + write + guard
+static constexpr uint32_t kFmodMaxPeriodUs   = 60000000;   // 60 s per sample (mHz modulation)
+static constexpr int64_t  kFmodGuardUs       = 100;        // write done this long before the next edge
+static constexpr int64_t  kFmodWriteBudgetUs = 300;        // one write (≤ 150 µs measured) + guard + margin
+static constexpr int64_t  kFmodStartUs       = 2000;       // first edge after the warm-up
+
+struct fmod_state_t {
+  uint8_t*  table  = NULL;     // levels, protocol mA
+  uint16_t  total  = 0;        // length announced at offset 0
+  uint16_t  filled = 0;        // levels received so far (uploads are sequential)
+  uint32_t  crc    = 0;        // CRC-32 (zlib polynomial) of table[0..filled)
+  uint32_t* raw    = NULL;     // got x info.values
+  int32_t*  late   = NULL;     // edge − planned slot, µs
+  int32_t*  w_done = NULL;     // write completion after this sample's edge, µs; -1 = none
+  fmod_info_t info;
+};
+static fmod_state_t g_fmod;
+
+static void fmod_free_results(void){
+  delete[] g_fmod.raw;    g_fmod.raw = NULL;
+  delete[] g_fmod.late;   g_fmod.late = NULL;
+  delete[] g_fmod.w_done; g_fmod.w_done = NULL;
+  g_fmod.info = fmod_info_t();
+}
+
+int fmod_table_put(uint16_t total, uint16_t offset, const uint8_t* levels, uint16_t count){
+  if (offset == 0){
+    // A new table: the previous results describe a table that no longer exists.
+    fmod_free_results();
+    delete[] g_fmod.table;
+    g_fmod.table = NULL;
+    g_fmod.total = g_fmod.filled = 0;
+    g_fmod.crc = 0;
+    if (total == 0) return FMOD_OK;                    // fwav,0,0 just frees everything
+    if (total > FMOD_MAX_SAMPLES) return FMOD_BAD_ARG;
+    g_fmod.table = new (std::nothrow) uint8_t[total];
+    if (g_fmod.table == NULL) return FMOD_NOMEM;
+    memset(g_fmod.table, 0, total);
+    g_fmod.total = total;
+  }
+  if (g_fmod.table == NULL || total != g_fmod.total || offset != g_fmod.filled ||
+      (uint32_t) offset + count > g_fmod.total) return FMOD_BAD_ARG;
+  if (count == 0) return FMOD_OK;
+  memcpy(g_fmod.table + offset, levels, count);
+  g_fmod.filled = (uint16_t)(offset + count);
+  g_fmod.crc = esp_rom_crc32_le(g_fmod.crc, levels, count);
+  return FMOD_OK;
+}
+
+uint16_t fmod_table_total(void){ return g_fmod.total; }
+uint16_t fmod_table_filled(void){ return g_fmod.filled; }
+uint32_t fmod_table_crc(void){ return g_fmod.crc; }
+const fmod_info_t& fmod_info(void){ return g_fmod.info; }
+
+bool fmod_sample(uint16_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw){
+  if (g_fmod.raw == NULL || k >= g_fmod.info.got) return false;
+  *act_ma  = act_actual_ma(g_fmod.table[k]);
+  *late_us = g_fmod.late[k];
+  *w_us    = g_fmod.w_done[k];
+  *raw     = g_fmod.raw + (size_t) k * g_fmod.info.values;
+  return true;
+}
+
+// run_arr_trigger's quiet bands, each widened by one write: after the read-out the write
+// must still fit before the guard of the next edge.
+static TrigQuietMode fmod_pick_quiet_mode(int64_t period_us){
+  if (period_us >= kTrigQuietSleepCostUs + kTrigReadBudgetUs + kFmodWriteBudgetUs) return TRIG_QUIET_SLEEP;
+  if (period_us >= (int64_t) kTrigQuietWfiUs + kTrigReadBudgetUs + kFmodWriteBudgetUs) return TRIG_QUIET_WFI;
+  return TRIG_QUIET_BUSY;
+}
+
+int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist, bool allow_interrupt){
+  fmod_free_results();
+  fmod_info_t& info = g_fmod.info;
+  info.period_us = period_us;
+  info.slots = slots;
+  info.wdelay_us = wdelay_us;
+  info.persist = persist ? 1 : 0;
+  info.n = g_fmod.total;
+  info.table_crc = g_fmod.crc;
+  if (g_fmod.table == NULL || g_fmod.total == 0 || g_fmod.filled != g_fmod.total)
+    return info.rc = FMOD_NO_TABLE;
+  if ((slots != 2 && slots != 3) || period_us < kFmodMinPeriodUs || period_us > kFmodMaxPeriodUs ||
+      (int64_t) wdelay_us + kFmodWriteBudgetUs > (int64_t) period_us)
+    return info.rc = FMOD_BAD_ARG;
+  const uint16_t n = g_fmod.total;
+  const uint8_t values = (slots == 3) ? 8 : 6;
+  info.values = values;
+  g_fmod.raw    = new (std::nothrow) uint32_t[(size_t) n * values];
+  g_fmod.late   = new (std::nothrow) int32_t[n];
+  g_fmod.w_done = new (std::nothrow) int32_t[n];
+  if (g_fmod.raw == NULL || g_fmod.late == NULL || g_fmod.w_done == NULL){
+    fmod_free_results();
+    info.period_us = period_us; info.slots = slots; info.wdelay_us = wdelay_us;
+    info.persist = persist ? 1 : 0; info.n = n; info.table_crc = g_fmod.crc;
+    return info.rc = FMOD_NOMEM;
+  }
+  if (!act_fast_begin(g_fmod.table[0])) return info.rc = FMOD_AS7341;
+
+  const uint8_t* table = g_fmod.table;
+  int rc = FMOD_OK;
+  act_set(table[0], NULL);
+  if (!act_adpd_arm(slots, values)){
+    rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+  }else{
+    g_trig_quiet_mode = fmod_pick_quiet_mode((int64_t) period_us);
+    info.quiet = (uint8_t) g_trig_quiet_mode;
+    const uint16_t bytes = (uint16_t) values * 3;
+    uint32_t ret[8];
+    int64_t t_trig = 0, now_us = 0, gap_us = 0, margin_us = 0;
+    uint16_t fifo_c = 0;
+    const int64_t t0 = esp_timer_get_time() + kFmodStartUs;
+    bool host_abort = false;
+    for (uint16_t k = 0; k < n; k++){
+      const int64_t planned = t0 + (int64_t) k * (int64_t) period_us;
+      // ── pace to the slot like run_arr_trigger: light-sleep the long part, busy-wait the rest ──
+      // A host byte arriving in light sleep wakes the core (setup enables UART wake) but is
+      // itself lost, so the wake cause IS the abort; otherwise a slow run (most of each
+      // period asleep) would only notice an abort that happened to land while awake.
+      now_us = esp_timer_get_time();
+      while ((gap_us = planned - now_us) > kTrigSleepMinGapUs){
+        margin_us = gap_us * kTrigSleepMarginPct / 100;
+        if (margin_us < kTrigSleepMarginUs) margin_us = kTrigSleepMarginUs;
+        esp_sleep_enable_timer_wakeup((uint64_t)(gap_us - margin_us));
+        esp_light_sleep_start();
+        if (allow_interrupt && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART){
+          host_abort = true;
+          break;
+        }
+        now_us = esp_timer_get_time();
+      }
+      if (host_abort){
+        rc = FMOD_ABORTED;
+        break;
+      }
+      while (esp_timer_get_time() < planned) { }
+
+      if (!trig_fire_and_wait((uint8_t) bytes, &t_trig, &fifo_c)){
+        rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+        break;
+      }
+      const int64_t late = t_trig - planned;
+      if (late > (int64_t) info.max_late_us) info.max_late_us = (uint32_t) late;
+      if (fifo_c != bytes){                  // one re-read, as run_arr_trigger does
+        uint16_t c2 = 0;
+        if (adpd.fifo_count(&c2) != jii::adpd6000::kOk || c2 != bytes){
+          rc = ARR_TRIG_FIFO_DESYNC;
+          break;
+        }
+      }
+      if (adpd.readfifo_block(values, 3, ret) != jii::adpd6000::kOk){
+        rc = ARR_TRIG_IO_ERROR;
+        break;
+      }
+      memcpy(g_fmod.raw + (size_t) k * values, ret, sizeof(uint32_t) * values);
+      g_fmod.late[k] = (int32_t) late;
+      g_fmod.w_done[k] = -1;
+
+      // ── the next level: one write after the read-out, done before the guard ──
+      if (k + 1U < n && act_led_byte(table[k + 1]) != act_led_byte(table[k])){
+        const int64_t t_w = t_trig + (int64_t) wdelay_us;
+        while (esp_timer_get_time() < t_w) { }
+        int64_t t_done = 0;
+        act_set(table[k + 1], &t_done);
+        g_fmod.w_done[k] = (int32_t)(t_done - t_trig);
+        if (t_done > planned + (int64_t) period_us - kFmodGuardUs) info.guard_late++;
+      }
+      info.got++;
+      // Any byte from the host while awake aborts too. What was acquired stays.
+      if (allow_interrupt && Serial.available() > 0){
+        rc = FMOD_ABORTED;
+        break;
+      }
+    }
+    if (rc == FMOD_ABORTED){
+      // Swallow the abort burst so its bytes are not parsed as a command after the reply
+      // (a bare '\n' is ignored by the console anyway, the recommended abort byte).
+      delay(20);
+      while (Serial.available() > 0) Serial.read();
+    }
+  }
+  // Read the LED register back while the bank is still held: proof of the last write, and
+  // the level a persisted run leaves the leaf at.
+  uint8_t led_reg = 0;
+  if (act_reg_read(kActRegLed, &led_reg))
+    info.led_end_ma = (led_reg & kActLedAct) ? (uint16_t)(4 + 2 * (led_reg & 0x7F)) : 0;
+  act_fast_end(persist && rc == FMOD_OK);    // an aborted or failed run always goes dark
+  act_adpd_teardown();
+  info.writes = g_act.writes;
+  info.write_errors = g_act.errors;
+  info.write_min_us = g_act.write_min_us;
+  info.write_max_us = g_act.write_max_us;
+  return info.rc = rc;
+}
+
+
 #ifdef AMBIT_DIAG_TRIGGER
 // ═════════════════════════════════════════════════════════════════════════════
 // Bench diagnostics — plans/DETERMINISTIC_ADPD.md Phase 0 (gates V0, V1f)
@@ -2189,6 +2556,302 @@ int measure_first_ratio(uint16_t reps, uint16_t N, uint16_t freq, uint8_t integ)
                 (fabs(dev_pct) < noise_pct)
                   ? "COMMON-MODE -> relative yield unaffected; no warm-up needed"
                   : "RATIO SHIFTS -> channel-specific settling; warm-up / drop-first warranted");
+  Serial.flush();
+  return 0;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Actinic-modulation bench — plans/FREQ_RESPONSE_BENCH.md (checks B1–B4)
+// ═════════════════════════════════════════════════════════════════════════════
+// What fmod_run() needs to be right: how fast the light follows a register write and
+// where inside an ADPD sequence a write corrupts the sample (tastep); how the raw dark/lit
+// values behave from 0 to 255 mA — linearity, clipping, actinic -> PAM crosstalk (tamod,
+// static); what a square does to the PAM signal and the LED over seconds (tamod, square).
+// tasq is the bare toggle for a scope. All use the fast path above and type-1 optics.
+static constexpr uint16_t kActMaxRows       = 1500;     // 1500 x (8 raw + 2) words ≈ 60 KB, one verb
+static constexpr int64_t  kActMaxRunUs      = 600LL * 1000000LL;   // one bench run <= 10 min
+static constexpr uint32_t kActMinPeriodUs   = 700;
+static constexpr uint32_t kActMaxPeriodUs   = 2000000;
+static constexpr int64_t  kActWriteBudgetUs = 250;      // planned write + guard, for validation
+static constexpr int64_t  kActEdgeGuardUs   = 100;      // a write ending later counts as guard_late
+static constexpr uint8_t  kActReadout       = 8;        // type-1 optics, num_ts 3: 8 values x 3 bytes
+static constexpr uint16_t kActReadoutBytes  = 24;
+// tasq busy-waits the whole time: past the 5 s task-watchdog window the IDF prints a
+// TWDT line on UART0. Four seconds per call; repeat the call for a longer picture.
+static constexpr int64_t  kActScopeMaxUs    = 4000000;
+
+// tastep needs the write INSIDE a sequence for d < 0, so it fires and polls by hand
+// instead of trig_fire_and_wait() (which sleeps / WFIs through the sequence).
+static int64_t act_fire_edge(void){
+  const int64_t t = esp_timer_get_time();
+  digitalWrite(10, HIGH);
+  delayMicroseconds(kTrigPulseUs);
+  digitalWrite(10, LOW);
+  return t;
+}
+
+static int act_wait_sequence(int64_t t_edge){
+  while ((uint32_t)(esp_timer_get_time() - t_edge) < kTrigSampleTimeoutUs){
+    uint16_t c = 0;
+    if (adpd.fifo_count(&c) != jii::adpd6000::kOk) return ARR_TRIG_IO_ERROR;
+    if (c == kActReadoutBytes) return ARR_TRIG_OK;
+    if (c > kActReadoutBytes) return ARR_TRIG_FIFO_DESYNC;
+  }
+  return ARR_TRIG_LOST_TRIGGER;
+}
+
+static void act_print_raw(const uint32_t* r){
+  Serial.printf("%u,%u,%u,%u,%u,%u,%u,%u\n",
+                (unsigned) r[0], (unsigned) r[1], (unsigned) r[2], (unsigned) r[3],
+                (unsigned) r[4], (unsigned) r[5], (unsigned) r[6], (unsigned) r[7]);
+}
+
+// tamod,<lo_mA>,<hi_mA>,<half>,<N>,<period_us>,<wdelay_us> — N EXT_SYNC samples at a
+// fixed period with the actinic on a commanded square. Sample k sees
+//   level(k) = hi                         if half == 0 (static level)
+//            = ((k / half) odd) ? hi : lo otherwise (starts low, half samples per half-period)
+// Each half-period boundary is ONE register write, issued after sample k's read-out and
+// no earlier than wdelay_us after its edge. lo == hi with half > 0 is the control (the same
+// writes, no light change). Pacing and quiet modes copy run_arr_trigger.
+// Reply: "tamod: ..." and "tamod_writes: ..." headers, then CSV
+//   idx,t_us,act_mA,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730
+// (t_us from the first edge; act_mA = level held during the sample; w_us = completion of
+// the write issued after it, µs after its edge, -1 none) and "tamod end".
+int measure_act_mod(uint16_t lo, uint16_t hi, uint16_t half, uint16_t N, uint32_t period_us, uint32_t wdelay_us){
+  if (lo > kActMaxMa || hi > kActMaxMa || N == 0 || N > kActMaxRows ||
+      period_us < kActMinPeriodUs || period_us > kActMaxPeriodUs ||
+      (int64_t) wdelay_us + kActWriteBudgetUs > (int64_t) period_us ||
+      (int64_t) N * (int64_t) period_us > kActMaxRunUs){
+    Serial.printf("ERROR tamod lo=%u hi=%u half=%u N=%u period_us=%u wdelay_us=%u\n",
+                  lo, hi, half, N, (unsigned) period_us, (unsigned) wdelay_us);
+    Serial.flush();
+    return -1;
+  }
+  uint32_t* raw    = new (std::nothrow) uint32_t[(size_t) N * kActReadout];
+  uint32_t* t_edge = new (std::nothrow) uint32_t[N];
+  int32_t*  w_done = new (std::nothrow) int32_t[N];
+  if (raw == NULL || t_edge == NULL || w_done == NULL){
+    delete[] raw; delete[] t_edge; delete[] w_done;
+    Serial.println("ERROR tamod no memory");
+    Serial.flush();
+    return -1;
+  }
+  auto level = [&](uint32_t k) -> uint16_t {
+    if (half == 0) return hi;
+    return ((k / half) & 1U) ? hi : lo;
+  };
+
+  int rc = 0;
+  uint16_t got = 0;
+  uint32_t guard_late = 0, max_late_us = 0;
+  unsigned quiet = 0;
+  if (!act_fast_begin()){
+    rc = -2;                                   // AS7341 absent or bus error
+  }else{
+    act_set(level(0), NULL);
+    if (!act_adpd_arm(3, kActReadout)){
+      rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+    }else{
+      g_trig_quiet_mode = trig_pick_quiet_mode((int64_t) period_us);
+      quiet = (unsigned) g_trig_quiet_mode;
+      uint32_t ret[kActReadout];
+      int64_t next_trigger = esp_timer_get_time(), t_trig = 0, t_first = 0;
+      int64_t now_us = 0, gap_us = 0, margin_us = 0;
+      uint16_t fifo_c = 0;
+      for (uint16_t k = 0; k < N; k++){
+        now_us = esp_timer_get_time();
+        while ((gap_us = next_trigger - now_us) > kTrigSleepMinGapUs){
+          margin_us = gap_us * kTrigSleepMarginPct / 100;
+          if (margin_us < kTrigSleepMarginUs) margin_us = kTrigSleepMarginUs;
+          esp_sleep_enable_timer_wakeup((uint64_t)(gap_us - margin_us));
+          esp_light_sleep_start();
+          now_us = esp_timer_get_time();
+        }
+        while (esp_timer_get_time() < next_trigger) { }
+
+        if (!trig_fire_and_wait((uint8_t) kActReadoutBytes, &t_trig, &fifo_c)){
+          rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+          break;
+        }
+        if (k == 0) t_first = t_trig;
+        else if (t_trig - next_trigger > (int64_t) max_late_us) max_late_us = (uint32_t)(t_trig - next_trigger);
+        next_trigger = t_trig + (int64_t) period_us;
+        if (fifo_c != kActReadoutBytes){
+          uint16_t c2 = 0;
+          if (adpd.fifo_count(&c2) != jii::adpd6000::kOk || c2 != kActReadoutBytes){
+            rc = ARR_TRIG_FIFO_DESYNC;
+            break;
+          }
+        }
+        if (adpd.readfifo_block(kActReadout, 3, ret) != jii::adpd6000::kOk){
+          rc = ARR_TRIG_IO_ERROR;
+          break;
+        }
+        memcpy(raw + (size_t) k * kActReadout, ret, sizeof(ret));
+        t_edge[k] = (uint32_t)(t_trig - t_first);
+        w_done[k] = -1;
+        if (half != 0 && (uint32_t) k + 1U < N && ((uint32_t) k + 1U) % half == 0){
+          const int64_t t_w = t_trig + (int64_t) wdelay_us;
+          while (esp_timer_get_time() < t_w) { }
+          int64_t t_done = 0;
+          act_set(level((uint32_t) k + 1U), &t_done);
+          w_done[k] = (int32_t)(t_done - t_trig);
+          if (t_done > next_trigger - kActEdgeGuardUs) guard_late++;
+        }
+        got++;
+      }
+    }
+    act_fast_end();
+    act_adpd_teardown();
+  }
+
+  Serial.printf("tamod: lo=%u hi=%u lo_mA=%u hi_mA=%u half=%u N=%u got=%u period_us=%u wdelay_us=%u quiet=%u rc=%d\n",
+                lo, hi, act_actual_ma(lo), act_actual_ma(hi), half, N, got, (unsigned) period_us,
+                (unsigned) wdelay_us, quiet, rc);
+  Serial.printf("tamod_writes: n=%u errors=%u write_min_us=%u write_max_us=%u guard_late=%u max_late_us=%u\n",
+                (unsigned) g_act.writes, (unsigned) g_act.errors, (unsigned) g_act.write_min_us,
+                (unsigned) g_act.write_max_us, (unsigned) guard_late, (unsigned) max_late_us);
+  Serial.println("idx,t_us,act_mA,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730");
+  for (uint16_t k = 0; k < got; k++){
+    Serial.printf("%u,%u,%u,%d,", k, (unsigned) t_edge[k], act_actual_ma(level(k)), (int) w_done[k]);
+    act_print_raw(raw + (size_t) k * kActReadout);
+  }
+  Serial.println("tamod end");
+  Serial.flush();
+  delete[] raw; delete[] t_edge; delete[] w_done;
+  return rc;
+}
+
+// tastep,<lo_mA>,<hi_mA>,<d_start_us>,<d_step_us>,<n_steps>,<reps>,<rest_ms> —
+// equivalent-time step response of the actinic AS THE ADPD SEES IT, and the write
+// keep-out window, without a scope. Per row: level lo, rest_ms, one lo->hi write and one
+// edge with d = edge − write completion ≈ d_set, then back to lo:
+//   d_set >= 0  the write completes, the edge fires d µs later: from which d does the
+//               sample see the settled level? (driver delay + rise/fall)
+//   d_set <  0  the edge fires first and the write starts |d_set| µs into the sequence:
+//               which part of the sequence does a light change corrupt? (keep-out window)
+// Rows run rep-outer, delay-inner, so drift and LED heating spread over every delay.
+// lo > hi measures the fall. The FIFO is busy-polled (core awake through the sequence):
+// this measures optics and timing, not the noise floor.
+// Reply: "tastep: ..." and "tastep_writes: ..." headers, CSV
+//   idx,d_set_us,d_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730
+// (d_us = measured edge − write completion, signed) and "tastep end".
+int measure_act_step(uint16_t lo, uint16_t hi, int32_t d_start, int32_t d_step,
+                     uint16_t n_steps, uint16_t reps, uint16_t rest_ms){
+  const int64_t d_end = (int64_t) d_start + (int64_t) d_step * ((int64_t) n_steps - 1);
+  const int64_t d_hi  = (d_end > d_start) ? d_end : (int64_t) d_start;
+  const uint32_t rows = (uint32_t) n_steps * reps;
+  if (lo > kActMaxMa || hi > kActMaxMa || n_steps == 0 || reps == 0 || rows > kActMaxRows ||
+      d_start < -5000 || d_start > 20000 || d_end < -5000 || d_end > 20000 ||
+      rest_ms == 0 || rest_ms > 1000 ||
+      (int64_t) rows * ((int64_t) rest_ms * 1000 + (d_hi > 0 ? d_hi : 0) + 2000) > kActMaxRunUs){
+    Serial.printf("ERROR tastep lo=%u hi=%u d_start_us=%d d_step_us=%d n_steps=%u reps=%u rest_ms=%u\n",
+                  lo, hi, (int) d_start, (int) d_step, n_steps, reps, rest_ms);
+    Serial.flush();
+    return -1;
+  }
+  uint32_t* raw    = new (std::nothrow) uint32_t[(size_t) rows * kActReadout];
+  int32_t*  d_meas = new (std::nothrow) int32_t[rows];
+  if (raw == NULL || d_meas == NULL){
+    delete[] raw; delete[] d_meas;
+    Serial.println("ERROR tastep no memory");
+    Serial.flush();
+    return -1;
+  }
+
+  int rc = 0;
+  uint16_t got = 0;
+  if (!act_fast_begin()){
+    rc = -2;
+  }else{
+    act_set(lo, NULL);
+    if (!act_adpd_arm(3, kActReadout)){
+      rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+    }else{
+      uint32_t ret[kActReadout];
+      for (uint16_t r = 0; r < reps && rc == 0; r++){
+        for (uint16_t i = 0; i < n_steps; i++){
+          const int32_t d = d_start + d_step * (int32_t) i;
+          delay(rest_ms);                      // at lo: LED cools, target recovers, idle task runs
+          int64_t t_edge = 0, t_done = 0;
+          if (d >= 0){
+            act_set(hi, &t_done);
+            while (esp_timer_get_time() < t_done + d) { }
+            t_edge = act_fire_edge();
+          }else{
+            t_edge = act_fire_edge();
+            while (esp_timer_get_time() < t_edge - d) { }
+            act_set(hi, &t_done);
+          }
+          rc = act_wait_sequence(t_edge);
+          if (rc == ARR_TRIG_OK && adpd.readfifo_block(kActReadout, 3, ret) != jii::adpd6000::kOk)
+            rc = ARR_TRIG_IO_ERROR;
+          act_set(lo, NULL);
+          if (rc != ARR_TRIG_OK) break;
+          d_meas[got] = (int32_t)(t_edge - t_done);
+          memcpy(raw + (size_t) got * kActReadout, ret, sizeof(ret));
+          got++;
+        }
+      }
+    }
+    act_fast_end();
+    act_adpd_teardown();
+  }
+
+  Serial.printf("tastep: lo=%u hi=%u lo_mA=%u hi_mA=%u d_start_us=%d d_step_us=%d n_steps=%u reps=%u "
+                "rest_ms=%u rows=%u got=%u rc=%d\n",
+                lo, hi, act_actual_ma(lo), act_actual_ma(hi), (int) d_start, (int) d_step, n_steps,
+                reps, rest_ms, (unsigned) rows, got, rc);
+  Serial.printf("tastep_writes: n=%u errors=%u write_min_us=%u write_max_us=%u\n",
+                (unsigned) g_act.writes, (unsigned) g_act.errors, (unsigned) g_act.write_min_us,
+                (unsigned) g_act.write_max_us);
+  Serial.println("idx,d_set_us,d_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730");
+  for (uint16_t row = 0; row < got; row++){
+    const int32_t d_set = d_start + d_step * (int32_t)(row % n_steps);
+    Serial.printf("%u,%d,%d,", row, (int) d_set, (int) d_meas[row]);
+    act_print_raw(raw + (size_t) row * kActReadout);
+  }
+  Serial.println("tastep end");
+  Serial.flush();
+  delete[] raw; delete[] d_meas;
+  return rc;
+}
+
+// tasq,<lo_mA>,<hi_mA>,<half_us>,<cycles> — the transition alone, for a scope: ADPD
+// stopped, actinic toggled lo<->hi (hi first) with one register write per transition on a
+// fixed half_us grid. Probe SCL or SDA (the bus is otherwise silent, so every burst is
+// one write and the level latches at its STOP condition) against a fast photodiode at
+// the leaf position. At most kActScopeMaxUs per call; LED off at the end.
+// Reply: one "tasq: ..." line with the write timing.
+int measure_act_scope(uint16_t lo, uint16_t hi, uint32_t half_us, uint32_t cycles){
+  if (lo > kActMaxMa || hi > kActMaxMa || half_us < 200 || half_us > 1000000 || cycles == 0 ||
+      2LL * (int64_t) half_us * (int64_t) cycles > kActScopeMaxUs){
+    Serial.printf("ERROR tasq lo=%u hi=%u half_us=%u cycles=%u\n",
+                  lo, hi, (unsigned) half_us, (unsigned) cycles);
+    Serial.flush();
+    return -1;
+  }
+  adpd.STOP();                                 // no measuring pulses on the scope photodiode
+  if (!act_fast_begin()){
+    Serial.println("ERROR tasq as7341");
+    Serial.flush();
+    return -2;
+  }
+  uint32_t late_max = 0;
+  int64_t slot = esp_timer_get_time() + 100;
+  for (uint32_t c = 0; c < 2U * cycles; c++){
+    while (esp_timer_get_time() < slot) { }
+    const int64_t late = esp_timer_get_time() - slot;
+    if (late > (int64_t) late_max) late_max = (uint32_t) late;
+    act_set((c & 1U) ? lo : hi, NULL);
+    slot += half_us;
+  }
+  act_fast_end();
+  Serial.printf("tasq: lo_mA=%u hi_mA=%u half_us=%u cycles=%u writes=%u errors=%u write_min_us=%u "
+                "write_max_us=%u late_max_us=%u\n",
+                act_actual_ma(lo), act_actual_ma(hi), (unsigned) half_us, (unsigned) cycles,
+                (unsigned) g_act.writes, (unsigned) g_act.errors, (unsigned) g_act.write_min_us,
+                (unsigned) g_act.write_max_us, (unsigned) late_max);
   Serial.flush();
   return 0;
 }

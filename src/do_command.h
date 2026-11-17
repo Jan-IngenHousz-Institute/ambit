@@ -65,6 +65,103 @@ static void console_arrunt(const char* command = "arrunt"){
   if (rc != ARR_TRIG_OK) Serial.printf("ERROR %s %d\n", command, rc);
 }
 
+/* ── Actinic modulation (frequency response): fwav / frun / fdump ─────────────────────
+ * Text adapter for fmod_* (PAM.h). The table travels as hex, two digits per level, in
+ * chunks of at most FMOD_CHUNK_MAX levels: one chunk line (≈210 bytes) stays inside the
+ * 256-byte UART RX buffer even if the loop is slow to start reading, and the host waits for
+ * each "fwav:" reply before sending the next chunk (flow control without a protocol). The
+ * running CRC-32 in the reply is zlib's, so the host can verify the whole table. */
+#define FMOD_CHUNK_MAX 96
+
+static int hex_nibble(char c){
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// fwav,<total>,<offset>,<hex levels>: offset 0 starts a new table (total 0 frees it).
+static void console_fwav(void){
+  const long total  = Serial_Input_Long(",", 10);
+  const long offset = Serial_Input_Long(",", 10);
+  char hex[2 * FMOD_CHUNK_MAX + 4] = {0};
+  Serial_Input_Chars(hex, ",", 10, sizeof(hex) - 1);
+  const size_t len = strlen(hex);
+  uint8_t levels[FMOD_CHUNK_MAX];
+  bool ok = total >= 0 && total <= FMOD_MAX_SAMPLES && offset >= 0 && offset <= total &&
+            (len % 2) == 0 && len / 2 <= FMOD_CHUNK_MAX;
+  for (size_t i = 0; ok && i < len / 2; i++){
+    const int hi = hex_nibble(hex[2 * i]), lo = hex_nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) ok = false;
+    else levels[i] = (uint8_t)((hi << 4) | lo);
+  }
+  const int rc = ok ? fmod_table_put((uint16_t) total, (uint16_t) offset, levels, (uint16_t)(len / 2))
+                    : FMOD_BAD_ARG;
+  if (rc == FMOD_OK){
+    Serial.printf("fwav: total=%u filled=%u crc=%08x\n", fmod_table_total(), fmod_table_filled(),
+                  (unsigned) fmod_table_crc());
+  }else{
+    Serial.printf("ERROR fwav %d total=%ld offset=%ld hex_len=%u\n", rc, total, offset, (unsigned) len);
+  }
+  Serial.flush();
+}
+
+// The whole result block of the last run: header lines, CSV, "frun end". frun prints it once
+// after the run; fdump prints it again (a host that lost part of the transfer re-reads it).
+//   t of sample k = k·period_us + late_us (µs from the first edge's slot)
+//   act_mA = actinic held during sample k (the carrier); w_us = completion of the write
+//   issued after sample k (µs after its edge, -1 = no level change)
+static void console_fmod_dump(void){
+  const fmod_info_t& f = fmod_info();
+  Serial.printf("frun: n=%u got=%u period_us=%u slots=%u wdelay_us=%u persist=%u quiet=%u rc=%d crc=%08x "
+                "led_end_mA=%u\n",
+                f.n, f.got, (unsigned) f.period_us, f.slots, (unsigned) f.wdelay_us, f.persist, f.quiet,
+                f.rc, (unsigned) f.table_crc, f.led_end_ma);
+  Serial.printf("frun_writes: writes=%u errors=%u write_min_us=%u write_max_us=%u guard_late=%u max_late_us=%u\n",
+                (unsigned) f.writes, (unsigned) f.write_errors, (unsigned) f.write_min_us,
+                (unsigned) f.write_max_us, (unsigned) f.guard_late, (unsigned) f.max_late_us);
+  Serial.println(f.values == 8 ? "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730"
+                               : "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit");
+  char line[128];
+  for (uint16_t k = 0; k < f.got; k++){
+    uint16_t ma = 0;
+    int32_t late = 0, w = 0;
+    const uint32_t* r = NULL;
+    if (!fmod_sample(k, &ma, &late, &w, &r)) break;
+    int pos = snprintf(line, sizeof(line), "%u,%u,%d,%d", k, ma, (int) late, (int) w);
+    for (uint8_t v = 0; v < f.values && pos > 0 && pos < (int) sizeof(line); v++)
+      pos += snprintf(line + pos, sizeof(line) - pos, ",%u", (unsigned) r[v]);
+    Serial.println(line);
+  }
+  Serial.println("frun end");
+  Serial.flush();
+}
+
+// frun,<period_us>[,<slots 2|3>][,<wdelay_us>][,<persist 0|1>]: play the uploaded table.
+// Refusals before any sample answer one "ERROR frun <rc>" line; an aborted or failed run
+// still dumps what it got. Abort: any byte from the host ('\n' recommended, it is ignored
+// by the console), repeated until the reply starts.
+static void console_frun(void){
+  const long period  = Serial_Input_Long(",", 10);
+  const long slots   = Serial_Input_Long(",", 10);
+  const long wdelay  = Serial_Input_Long(",", 10);
+  const long persist = Serial_Input_Long(",", 10);
+  if (period <= 0 || slots < 0 || slots > 3 || wdelay < 0 || persist < 0 || persist > 1){
+    Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld\n", (int) FMOD_BAD_ARG,
+                  period, slots, wdelay, persist);
+    Serial.flush();
+    return;
+  }
+  const int rc = fmod_run((uint32_t) period, (uint8_t)(slots ? slots : 2), (uint32_t) wdelay,
+                          persist == 1, true);
+  if (rc != FMOD_OK && fmod_info().got == 0){
+    Serial.printf("ERROR frun %d\n", rc);
+    Serial.flush();
+    return;
+  }
+  console_fmod_dump();
+}
+
 void do_command(char *choose){
 
     int setting;
@@ -295,6 +392,20 @@ void do_command(char *choose){
       console_arrunt();
       break;
 
+    // Actinic modulation for frequency-response work (PAM.h fmod_*): upload a table of
+    // actinic levels, play it on a fixed EXT_SYNC grid, read the raw samples back.
+    case hash("fwav"):      // fwav,<total>,<offset>,<hex levels, <= 96 per line>
+      console_fwav();
+      break;
+
+    case hash("frun"):      // frun,<period_us>[,<slots 2|3>][,<wdelay_us>]
+      console_frun();
+      break;
+
+    case hash("fdump"):     // re-print the last frun result block
+      console_fmod_dump();
+      break;
+
 #ifdef AMBIT_DIAG_TRIGGER
     // Bench diagnostics for plans/DETERMINISTIC_ADPD.md (Phase 0 / gate V0, V1f).
     // Branch-only: compiled out without -DAMBIT_DIAG_TRIGGER (platformio.ini).
@@ -409,6 +520,68 @@ void do_command(char *choose){
       uint16_t N    = (uint16_t) Serial_Input_Long(",", 10);
       uint16_t freq = (uint16_t) Serial_Input_Long(",", 10);
       measure_raw(mode, N, freq);
+    }
+      break;
+
+    // Actinic-modulation bench (plans/FREQ_RESPONSE_BENCH.md). Negative or oversized
+    // arguments are refused here (clamped so a cast can never wrap into range); the
+    // measure_act_* functions check the real ranges. Every call answers, so a host can
+    // tell a diag image ("ERROR tamod ...") from a release image ("BAD COMMAND").
+    case hash("tamod"):     // tamod,<lo_mA>,<hi_mA>,<half>,<N>,<period_us>,<wdelay_us>
+    {
+      const long lo     = Serial_Input_Long(",", 10);
+      const long hi     = Serial_Input_Long(",", 10);
+      const long half   = Serial_Input_Long(",", 10);
+      const long n      = Serial_Input_Long(",", 10);
+      const long period = Serial_Input_Long(",", 10);
+      const long wdelay = Serial_Input_Long(",", 10);
+      if (lo < 0 || hi < 0 || half < 0 || n < 0 || period < 0 || wdelay < 0){
+        Serial.println("ERROR tamod negative argument");
+        Serial.flush();
+      }else{
+        measure_act_mod((uint16_t)(lo > 65535 ? 65535 : lo), (uint16_t)(hi > 65535 ? 65535 : hi),
+                        (uint16_t)(half > 65535 ? 65535 : half), (uint16_t)(n > 65535 ? 65535 : n),
+                        (uint32_t) period, (uint32_t) wdelay);
+      }
+    }
+      break;
+
+    case hash("tastep"):    // tastep,<lo_mA>,<hi_mA>,<d_start_us>,<d_step_us>,<n_steps>,<reps>,<rest_ms>
+    {
+      const long lo      = Serial_Input_Long(",", 10);
+      const long hi      = Serial_Input_Long(",", 10);
+      const long d_start = Serial_Input_Long(",", 10);
+      const long d_step  = Serial_Input_Long(",", 10);
+      const long n_steps = Serial_Input_Long(",", 10);
+      const long reps    = Serial_Input_Long(",", 10);
+      const long rest_ms = Serial_Input_Long(",", 10);
+      if (lo < 0 || hi < 0 || n_steps < 0 || reps < 0 || rest_ms < 0 ||
+          d_start < -100000 || d_start > 100000 || d_step < -100000 || d_step > 100000){
+        Serial.println("ERROR tastep argument out of range");
+        Serial.flush();
+      }else{
+        measure_act_step((uint16_t)(lo > 65535 ? 65535 : lo), (uint16_t)(hi > 65535 ? 65535 : hi),
+                         (int32_t) d_start, (int32_t) d_step,
+                         (uint16_t)(n_steps > 65535 ? 65535 : n_steps),
+                         (uint16_t)(reps > 65535 ? 65535 : reps),
+                         (uint16_t)(rest_ms > 65535 ? 65535 : rest_ms));
+      }
+    }
+      break;
+
+    case hash("tasq"):      // tasq,<lo_mA>,<hi_mA>,<half_us>,<cycles>
+    {
+      const long lo     = Serial_Input_Long(",", 10);
+      const long hi     = Serial_Input_Long(",", 10);
+      const long half   = Serial_Input_Long(",", 10);
+      const long cycles = Serial_Input_Long(",", 10);
+      if (lo < 0 || hi < 0 || half < 0 || cycles < 0){
+        Serial.println("ERROR tasq negative argument");
+        Serial.flush();
+      }else{
+        measure_act_scope((uint16_t)(lo > 65535 ? 65535 : lo), (uint16_t)(hi > 65535 ? 65535 : hi),
+                          (uint32_t) half, (uint32_t) cycles);
+      }
     }
       break;
 #endif

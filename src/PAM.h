@@ -79,6 +79,54 @@ void ambit_boot_gesture_resume(void);
 int run_arr_trigger(uint8_t length, uint8_t* arr, bool led_persist, bool allow_interrupt,
                     bool json_output = false, bool retain = false);
 
+// ── Actinic modulation: frequency response of fluorescence (plans/FREQ_RESPONSE_BENCH.md) ──
+// The host uploads a table of actinic levels (protocol mA: 0..3 off, 4..255 in 2 mA steps),
+// one per sample; fmod_run() plays it on a fixed EXT_SYNC grid and keeps the raw readouts.
+// The table IS the carrier: sample k is acquired with the actinic at table[k], because a level
+// only changes between sequences (one AS7341 register write after the read-out, finished
+// before the next edge). Square, sine, multisine, chirp are all just tables on the host.
+// Transport-agnostic: no wire I/O here (except draining an abort byte); adapters print.
+#define FMOD_MAX_SAMPLES (MAX_DATACLASS_SIZE - 1)
+enum FmodResult {
+    FMOD_OK       =   0,
+    FMOD_BAD_ARG  = -20,   // period / slots / write delay out of range, or a non-sequential upload
+    FMOD_NO_TABLE = -21,   // no complete table uploaded
+    FMOD_NOMEM    = -22,   // table or result buffers could not be allocated
+    FMOD_AS7341   = -23,   // AS7341 not reachable: no actinic
+    FMOD_ABORTED  = -24,   // the host sent a byte during the run; the samples so far are kept
+};                         // ADPD failures reuse ArrTriggerResult (-4 lost edge, -5 desync, -6 SPI)
+struct fmod_info_t {
+    int      rc = 0;
+    uint16_t n = 0;              // table length = samples requested
+    uint16_t got = 0;            // samples stored
+    uint8_t  slots = 2;          // 2: sun,leaf,s_dark,s_lit,r_dark,r_lit   3: + s730,r730
+    uint8_t  values = 6;         // raw words per sample
+    uint8_t  quiet = 0;          // TrigQuietMode used (0 busy, 1 wfi, 2 light sleep)
+    uint32_t period_us = 0;
+    uint32_t wdelay_us = 0;      // earliest write time after an edge (0 = right after the read-out)
+    uint32_t writes = 0, write_errors = 0, write_min_us = 0, write_max_us = 0;
+    uint32_t guard_late = 0;     // writes that finished inside the guard before the next edge
+    uint32_t max_late_us = 0;    // worst edge offset from its planned slot
+    uint32_t table_crc = 0;      // CRC-32 (zlib) of the table that was played
+    uint8_t  persist = 0;        // 1: the actinic was left at the last level after a clean run
+    uint16_t led_end_ma = 0;     // LED register read back at the end of the run (before switching off)
+};
+// Upload: offset 0 starts a new table of `total` levels (total 0 frees table and results);
+// later chunks must continue exactly where the previous one ended. Returns FmodResult.
+int fmod_table_put(uint16_t total, uint16_t offset, const uint8_t* levels, uint16_t count);
+uint16_t fmod_table_total(void);
+uint16_t fmod_table_filled(void);
+uint32_t fmod_table_crc(void);
+// Play the uploaded table: period_us per sample (750 µs .. 60 s), slots 2 or 3, writes not
+// before wdelay_us after an edge. Blocks until done. LED off at the end unless `persist`
+// (clean runs only: the leaf stays at the table's last level for the next run of a sweep).
+// Returns FmodResult.
+int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist, bool allow_interrupt);
+const fmod_info_t& fmod_info(void);
+// Sample k of the last run: actual actinic mA held during it, edge offset from its slot,
+// completion of the write issued after it (µs after its edge, -1 none), raw words.
+bool fmod_sample(uint16_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw);
+
 #ifdef AMBIT_DIAG_TRIGGER
 // Bench diagnostics (plan §6 Phase 0, gates V0/V1f). Console-only, branch-only:
 // they print on UART0 and are compiled out without -DAMBIT_DIAG_TRIGGER.
@@ -121,6 +169,15 @@ int measure_farred_tail(uint8_t frrep, uint32_t start_us, uint32_t step_us, uint
 // s730, r730) as CSV; mode 0 = free-run at freq, 1 = EXT_SYNC paced at freq. For the
 // "why is s_630 9 % higher in EXT_SYNC" question: which raw term moves.
 int measure_raw(uint8_t mode, uint16_t N, uint16_t freq);
+// Actinic-modulation bench (plans/FREQ_RESPONSE_BENCH.md): levels in protocol mA.
+// tamod,<lo>,<hi>,<half>,<N>,<period_us>,<wdelay_us>: N samples, static (half 0) or square.
+int measure_act_mod(uint16_t lo, uint16_t hi, uint16_t half, uint16_t N, uint32_t period_us, uint32_t wdelay_us);
+// tastep,<lo>,<hi>,<d_start_us>,<d_step_us>,<n_steps>,<reps>,<rest_ms>: equivalent-time
+// step response + write keep-out window (edge − write completion swept through d).
+int measure_act_step(uint16_t lo, uint16_t hi, int32_t d_start, int32_t d_step,
+                     uint16_t n_steps, uint16_t reps, uint16_t rest_ms);
+// tasq,<lo>,<hi>,<half_us>,<cycles>: bare lo<->hi toggle for a scope, ADPD stopped.
+int measure_act_scope(uint16_t lo, uint16_t hi, uint32_t half_us, uint32_t cycles);
 #endif
 
 // ── Async (trigger/poll/fetch) result holder — parallel measurement protocol ──
