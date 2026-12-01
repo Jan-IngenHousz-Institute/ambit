@@ -1,5 +1,6 @@
 #include "nvs1.h"
 #include "src/mlx90632/u_mlx.h"
+#include "src/as7341/spec_meas.h"
 #include <Preferences.h>
 #include "nvs.h"
 #include <cmath>
@@ -23,6 +24,7 @@ static const char *const SPEC_SENS_KEY = "spec_sens";
 static const char *const PAR_WEIGHT_KEY = "par_w";
 static const char *const PAR_SLOPE_KEY = "par_slope";
 static const char *const PAR_INTERCEPT_KEY = "par_icept";
+static const char *const SPEC_EXPOSURE_KEY = "spec_exp";
 
 // Largest blob this module reads or writes: one ten-element float vector.
 // Bounds the readback buffer in save_calibration_blob() so it can stay on stack.
@@ -165,6 +167,17 @@ esp_err_t save_par_intercept(float value){
         ambit_spec_calibration.par_intercept = value;
         ambit_spec_tier3_stored = true;   // cmd 35 flags bit9
     }
+    return err;
+}
+
+/* Four bytes, byte-explicit (encode_spec_exposure), so the stored layout does
+ * not depend on how the compiler pads SpecExposure. */
+esp_err_t save_spec_exposure(const ambit_calibration::SpecExposure &exposure){
+    if (!ambit_calibration::valid_spec_exposure(exposure)) return ESP_ERR_INVALID_ARG;
+    uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+    ambit_calibration::encode_spec_exposure(exposure, blob);
+    const esp_err_t err = save_calibration_blob(SPEC_EXPOSURE_KEY, blob, sizeof(blob));
+    if (err == ESP_OK) spec_exposure_set(exposure);
     return err;
 }
 
@@ -313,6 +326,19 @@ static void load_spec_calibration(){
         if (ambit_calibration::valid_par_intercept(value)){
             ambit_spec_calibration.par_intercept = value;
             ambit_spec_tier3_stored = true;
+        }
+    }
+
+    /* Exposure for cmd 35 and its mirrors. Reset to the default first so a
+     * reload (cmd 37 calls load_info_from_nvs) leaves RAM equal to NVS, then
+     * adopt the stored value only if it is exactly four bytes and passes the
+     * setter's predicate. spec_exposure_set() refuses an invalid one, which
+     * leaves the default in place. */
+    spec_exposure_set(ambit_calibration::SPEC_EXPOSURE_DEFAULT);
+    if (preferences.isKey(SPEC_EXPOSURE_KEY)){
+        uint8_t scratch[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+        if (preferences.getBytes(SPEC_EXPOSURE_KEY, scratch, sizeof(scratch)) == sizeof(scratch)){
+            spec_exposure_set(ambit_calibration::decode_spec_exposure(scratch));
         }
     }
 

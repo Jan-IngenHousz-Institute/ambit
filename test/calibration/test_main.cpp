@@ -257,6 +257,299 @@ void test_wrap_safe_timeout() {
         "timeout expires correctly across millis wrap");
 }
 
+// ── AS7341 exposure ──────────────────────────────────────────────────────────
+
+// The firmware's spectral seeds (src/nvs1.h), restated because nvs1.h needs
+// Arduino.h. Channel order F1..F8, NIR, Clear.
+const float kSpecOffset[ambit_calibration::SPEC_CHANNEL_COUNT] = {
+    0.00196979f, 0.00724927f, 0.00319381f, 0.001314659f, 0.001468153f,
+    0.001858105f, 0.001762778f, 0.00521704f, 0.001f, 0.003f,
+};
+const float kSpecSens[ambit_calibration::SPEC_CHANNEL_COUNT] = {
+    34.950663f, 65.289484f, 72.697997f, 63.273264f, 56.737110f,
+    52.958660f, 48.706781f, 42.671670f, 5.781618f, 31.565986f,
+};
+const float kParWeight[ambit_calibration::SPEC_CHANNEL_COUNT] = {
+    40.8063026f, 42.1780116f, 69.8493647f, 85.8748691f, 61.8955888f,
+    43.742399f, 51.5713801f, 14.7054614f, -27.2526003f, 19.3083196f,
+};
+
+bool same_exposure(const ambit_calibration::SpecExposure &a,
+                   const ambit_calibration::SpecExposure &b) {
+  return ambit_calibration::same_spec_exposure(a, b);
+}
+
+void test_spec_exposure_bounds() {
+  check(ambit_calibration::valid_spec_exposure(ambit_calibration::SPEC_EXPOSURE_DEFAULT),
+        "the default exposure is accepted");
+  check(ambit_calibration::valid_spec_exposure(10, 99, 499), "512x is the top gain");
+  check(!ambit_calibration::valid_spec_exposure(11, 99, 499),
+        "gain ordinal 11 is rejected");
+  check(ambit_calibration::valid_spec_exposure(2, 0, 999),
+        "1000 steps (2.78 ms) is the shortest accepted exposure");
+  check(!ambit_calibration::valid_spec_exposure(2, 0, 998),
+        "999 steps is rejected");
+  check(ambit_calibration::valid_spec_exposure(2, 99, 3599),
+        "360000 steps (1.0 s) is the longest accepted exposure");
+  check(!ambit_calibration::valid_spec_exposure(2, 99, 3600),
+        "360100 steps is rejected");
+  check(ambit_calibration::valid_spec_exposure(2, 0, 65534),
+        "ASTEP 65534 is accepted");
+  check(!ambit_calibration::valid_spec_exposure(2, 0, 65535),
+        "the reserved ASTEP 65535 is rejected");
+  check(ambit_calibration::valid_spec_exposure(2, 255, 999),
+        "ATIME 255 is accepted");
+  check(!ambit_calibration::valid_spec_exposure(2, 256, 999),
+        "ATIME 256 is rejected rather than wrapped to 0");
+  check(!ambit_calibration::valid_spec_exposure(0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU),
+        "huge values are rejected before the step product can overflow");
+}
+
+void test_spec_full_scale_and_tint() {
+  check(ambit_calibration::spec_full_scale(99, 499) == 50000U,
+        "default full scale is 50000");
+  check(ambit_calibration::spec_full_scale(0, 65533) == 65534U,
+        "full scale below the register limit is the step count");
+  check(ambit_calibration::spec_full_scale(0, 65534) == 65535U,
+        "65535 steps is exactly the register limit");
+  check(ambit_calibration::spec_full_scale(1, 32767) == 65535U,
+        "65536 steps caps at 65535, the largest count a channel can return");
+  check(ambit_calibration::spec_full_scale(99, 3599) == 65535U,
+        "the longest accepted exposure caps at 65535");
+  check(ambit_calibration::spec_full_scale(255, 65534) == 65535U,
+        "the largest register values cap without overflow");
+
+  check(fabs(ambit_calibration::spec_tint_ms(99, 499) - 139.0f) < 1e-3f,
+        "ATIME 99 / ASTEP 499 is 139 ms (the ms-tick sanity anchor)");
+  check(fabs(ambit_calibration::spec_tint_ms(0, 999) - 2.78f) < 1e-4f,
+        "1000 steps is 2.78 ms");
+}
+
+void test_spec_gain_multiplier() {
+  for (uint8_t ordinal = 0; ordinal <= ambit_calibration::SPEC_GAIN_ORDINAL_MAX; ++ordinal) {
+    const float expected = 0.5f * static_cast<float>(1UL << ordinal);
+    check(ambit_calibration::as7341_gain_multiplier(ordinal) == expected,
+          "gain ordinal " + std::to_string(ordinal) + " is 0.5 * 2^n");
+  }
+  check(ambit_calibration::as7341_gain_multiplier(11) == 512.0f &&
+            ambit_calibration::as7341_gain_multiplier(255) == 512.0f,
+        "ordinals above 10 clamp to 512x");
+}
+
+void test_spec_exposure_blob() {
+  uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+  ambit_calibration::encode_spec_exposure(ambit_calibration::SPEC_EXPOSURE_DEFAULT, blob);
+  check(blob[0] == 2 && blob[1] == 99 && blob[2] == 0xF3 && blob[3] == 0x01,
+        "the stored layout is gain, ATIME, ASTEP little-endian");
+
+  const ambit_calibration::SpecExposure top = {10, 255, 65534};
+  ambit_calibration::encode_spec_exposure(top, blob);
+  check(same_exposure(ambit_calibration::decode_spec_exposure(blob), top),
+        "the NVS blob round-trips at the top of every range");
+}
+
+void test_spec_raw_request() {
+  using ambit_calibration::SpecExposure;
+  const SpecExposure untouched = {7, 7, 7};
+  SpecExposure got = untouched;
+
+  const uint8_t zero[8] = {35, 0, 0, 0, 0, 0, 0, 0};
+  check(ambit_calibration::decode_spec_raw_request(zero, &got) ==
+                ambit_calibration::SPEC_REQUEST_CONFIGURED &&
+            same_exposure(got, untouched),
+        "the all-zero frame every shipped host sends means the configured exposure");
+
+  const uint8_t mode0_junk[8] = {35, 0, 6, 99, 0xF3, 0x01, 7, 7};
+  check(ambit_calibration::decode_spec_raw_request(mode0_junk, &got) ==
+            ambit_calibration::SPEC_REQUEST_CONFIGURED,
+        "mode 0 ignores bytes 2-7");
+
+  const uint8_t one_shot[8] = {35, 1, 6, 99, 0xF3, 0x01, 0, 0};
+  const SpecExposure expected = {6, 99, 499};
+  check(ambit_calibration::decode_spec_raw_request(one_shot, &got) ==
+                ambit_calibration::SPEC_REQUEST_ONE_SHOT &&
+            same_exposure(got, expected),
+        "mode 1 decodes gain, ATIME and little-endian ASTEP");
+
+  const uint8_t shortest[8] = {35, 1, 2, 0, 0xE7, 0x03, 0, 0};   // ASTEP 999
+  check(ambit_calibration::decode_spec_raw_request(shortest, &got) ==
+            ambit_calibration::SPEC_REQUEST_ONE_SHOT,
+        "a one-shot at the shortest accepted exposure is accepted");
+
+  const uint8_t refused[][8] = {
+      {35, 1, 11, 99, 0xF3, 0x01, 0, 0},   // gain ordinal 11
+      {35, 1, 2, 0, 0xFF, 0xFF, 0, 0},     // reserved ASTEP 65535
+      {35, 1, 2, 0, 0xE6, 0x03, 0, 0},     // 999 steps, below the minimum
+      {35, 1, 2, 99, 0x10, 0x0E, 0, 0},    // ASTEP 3600: 360100 steps, above the maximum
+      {35, 2, 6, 99, 0xF3, 0x01, 0, 0},    // unknown mode
+      {35, 1, 6, 99, 0xF3, 0x01, 1, 0},    // reserved byte 6 set
+      {35, 1, 6, 99, 0xF3, 0x01, 0, 1},    // reserved byte 7 set
+  };
+  for (const auto &frame : refused) {
+    got = untouched;
+    check(ambit_calibration::decode_spec_raw_request(frame, &got) ==
+                  ambit_calibration::SPEC_REQUEST_REFUSED &&
+              same_exposure(got, untouched),
+          "an invalid one-shot is refused and leaves the output alone (mode " +
+              std::to_string(frame[1]) + ", gain " + std::to_string(frame[2]) + ")");
+  }
+  check(ambit_calibration::decode_spec_raw_request(nullptr, &got) ==
+                ambit_calibration::SPEC_REQUEST_REFUSED &&
+            ambit_calibration::decode_spec_raw_request(one_shot, nullptr) ==
+                ambit_calibration::SPEC_REQUEST_REFUSED,
+        "missing buffers are refused");
+}
+
+void test_parse_unsigned_value() {
+  uint32_t value = 7;
+  check(ambit_calibration::parse_unsigned_value("65535", 0xFFFFU, &value) && value == 65535U,
+        "the upper bound is inclusive");
+  check(!ambit_calibration::parse_unsigned_value("65536", 0xFFFFU, &value) && value == 65535U,
+        "a value above the bound is rejected and leaves the output alone");
+  check(ambit_calibration::parse_unsigned_value(" 0 ", 10U, &value) && value == 0U,
+        "an explicit zero with whitespace parses");
+  const char *invalid[] = {"", " ", "abc", "1.5", "-1", "nan", "6x"};
+  for (const char *text : invalid) {
+    check(!ambit_calibration::parse_unsigned_value(text, 0xFFFFU, &value),
+          std::string("invalid unsigned token is rejected: '") + text + "'");
+  }
+}
+
+// The loop cmd 35 shipped with before it moved into spec_tier_chain(), copied
+// verbatim (with its old tint and gain helpers inlined). The move must not change
+// a single bit of chan[], par_tier2, par or clip_mask.
+void reference_cmd35_chain(const uint16_t raw[10], uint8_t gain_low, uint8_t gain_high,
+                           uint8_t atime, uint16_t astep, float par_slope,
+                           float par_intercept, float chan[10], float *par_tier2_out,
+                           float *par_out, uint16_t *clip_out) {
+  const float tint_ms = ((float) atime + 1.0f) * ((float) astep + 1.0f) * 2.78e-3f;
+  const float gain_lo = 0.5f * (float) (1UL << gain_low);
+  const float gain_hi = 0.5f * (float) (1UL << gain_high);
+
+  float par_tier2 = 0.0f;
+  uint16_t clip_mask = 0;
+  for (uint8_t i = 0; i < 10; i++) {
+    const float gain = (i < 4) ? gain_lo : gain_hi;
+    const float x = (float) raw[i] / (gain * tint_ms);
+    float s = x - kSpecOffset[i];
+    if (s < 0.0f) {
+      s = 0.0f;
+      clip_mask |= (uint16_t) (1U << i);
+    }
+    chan[i] = s * kSpecSens[i];
+    par_tier2 += kParWeight[i] * s;
+  }
+  *par_out = par_slope * par_tier2 + par_intercept;
+  *par_tier2_out = par_tier2;
+  *clip_out = clip_mask;
+}
+
+void test_spec_tier_chain_matches_cmd35_reference() {
+  const uint16_t raws[][10] = {
+      {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},                                   // dark: all clip
+      {250, 445, 584, 667, 723, 695, 612, 389, 222, 2502},              // dim office
+      {49999, 31000, 12, 1, 40000, 50000, 3, 27000, 15000, 50000},      // mixed, some at the rail
+  };
+  struct { uint8_t gl, gh, atime; uint16_t astep; } exposures[] = {
+      {2, 2, 99, 499}, {3, 5, 29, 599}, {0, 10, 0, 999}, {10, 0, 99, 3599},
+  };
+  for (const auto &raw : raws) {
+    for (const auto &e : exposures) {
+      float ref_chan[10], ref_t2 = 0.0f, ref_par = 0.0f;
+      uint16_t ref_clip = 0;
+      reference_cmd35_chain(raw, e.gl, e.gh, e.atime, e.astep, 1.25f, -3.5f,
+                            ref_chan, &ref_t2, &ref_par, &ref_clip);
+
+      ambit_calibration::SpecTierResult got;
+      ambit_calibration::spec_tier_chain(raw, e.gl, e.gh, e.atime, e.astep, kSpecOffset,
+                                         kSpecSens, kParWeight, 1.25f, -3.5f, &got);
+      bool same = got.par_tier2 == ref_t2 && got.par == ref_par && got.clip_mask == ref_clip;
+      for (uint8_t i = 0; i < 10; i++) same = same && got.chan[i] == ref_chan[i];
+      check(same, "spec_tier_chain is bit-identical to the shipped cmd 35 loop (gains " +
+                      std::to_string(e.gl) + "/" + std::to_string(e.gh) + ", ATIME " +
+                      std::to_string(e.atime) + ", ASTEP " + std::to_string(e.astep) + ")");
+    }
+  }
+}
+
+/* The property the whole feature rests on: one light, read at any exposure that
+ * neither saturates nor starves a channel, gives the same chan[] and par. Counts
+ * are synthesised from a fixed light in basic counts, quantised like the ADC,
+ * and capped at full scale. Unequal bank gains are included, so a NIR/Clear bank
+ * mix-up (they come from the HIGH read) fails here; the swapped-gain control
+ * shows the test is sensitive to it. */
+void test_spec_exposure_invariance() {
+  const double x_true[10] = {0.9, 1.6, 2.1, 2.4, 2.6, 2.5, 2.2, 1.4, 0.8, 9.0};
+  double s_true[10];
+  double par_true = 0.0;
+  for (uint8_t i = 0; i < 10; i++) {
+    s_true[i] = x_true[i] - kSpecOffset[i];
+    par_true += kParWeight[i] * s_true[i];
+  }
+
+  struct { uint8_t atime; uint16_t astep; } timings[] = {
+      {99, 499}, {0, 999}, {9, 999}, {29, 599}, {99, 3599}, {255, 1405},
+  };
+  const double min_counts = 200.0;     // quantisation <= 0.25 %
+  const double tolerance = 0.005;      // relative
+  int checked = 0, checked_unequal = 0, swap_detected = 0;
+  std::string first_failure;
+
+  for (const auto &t : timings) {
+    const double tint = ambit_calibration::spec_tint_ms(t.atime, t.astep);
+    const double full_scale = ambit_calibration::spec_full_scale(t.atime, t.astep);
+    for (uint8_t gl = 0; gl <= ambit_calibration::SPEC_GAIN_ORDINAL_MAX; gl++) {
+      for (uint8_t gh = 0; gh <= ambit_calibration::SPEC_GAIN_ORDINAL_MAX; gh++) {
+        if (!ambit_calibration::valid_spec_exposure(gl, t.atime, t.astep)) continue;
+
+        uint16_t raw[10];
+        bool usable = true;
+        for (uint8_t i = 0; i < 10 && usable; i++) {
+          const double gain = ambit_calibration::as7341_gain_multiplier(i < 4 ? gl : gh);
+          const double counts = x_true[i] * gain * tint;
+          if (counts < min_counts || counts >= full_scale) usable = false;
+          else raw[i] = static_cast<uint16_t>(floor(counts + 0.5));
+        }
+        if (!usable) continue;
+
+        ambit_calibration::SpecTierResult got;
+        ambit_calibration::spec_tier_chain(raw, gl, gh, t.atime, t.astep, kSpecOffset,
+                                           kSpecSens, kParWeight, 1.0f, 0.0f, &got);
+        bool ok = got.clip_mask == 0 &&
+                  fabs(got.par - par_true) <= tolerance * fabs(par_true);
+        for (uint8_t i = 0; i < 10; i++) {
+          const double expected = s_true[i] * kSpecSens[i];
+          ok = ok && fabs(got.chan[i] - expected) <= tolerance * expected;
+        }
+        if (!ok && first_failure.empty()) {
+          first_failure = "gains " + std::to_string(gl) + "/" + std::to_string(gh) +
+                          ", ATIME " + std::to_string(t.atime) + ", ASTEP " +
+                          std::to_string(t.astep);
+        }
+        checked++;
+
+        if (gl != gh) {
+          checked_unequal++;
+          ambit_calibration::SpecTierResult swapped;
+          ambit_calibration::spec_tier_chain(raw, gh, gl, t.atime, t.astep, kSpecOffset,
+                                             kSpecSens, kParWeight, 1.0f, 0.0f, &swapped);
+          const double nir_expected = s_true[8] * kSpecSens[8];
+          if (fabs(swapped.chan[8] - nir_expected) > 0.1 * nir_expected) swap_detected++;
+        }
+      }
+    }
+  }
+  check(first_failure.empty(),
+        "chan[] and par are exposure-independent within quantisation; first failure: " +
+            first_failure);
+  check(checked >= 20, "the invariance grid exercises enough exposures (" +
+                           std::to_string(checked) + ")");
+  check(checked_unequal >= 10, "the grid includes unequal bank gains (" +
+                                   std::to_string(checked_unequal) + ")");
+  check(swap_detected == checked_unequal,
+        "dividing NIR by the wrong bank's gain is caught on every unequal-gain case");
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +565,14 @@ int main() {
   test_par_weight_unset_detection();
   test_strict_calibration_float_parsing();
   test_wrap_safe_timeout();
+  test_spec_exposure_bounds();
+  test_spec_full_scale_and_tint();
+  test_spec_gain_multiplier();
+  test_spec_exposure_blob();
+  test_spec_raw_request();
+  test_parse_unsigned_value();
+  test_spec_tier_chain_matches_cmd35_reference();
+  test_spec_exposure_invariance();
   if (failures != 0) return 1;
   std::cout << "calibration tests passed\n";
   return 0;

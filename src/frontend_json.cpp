@@ -78,6 +78,96 @@ static void cmd_PAR(const String& args, JsonVariant root) {
   for (int i = 0; i < 10; i++) ch.add(spec[i]);
 }
 
+// ── AS7341 exposure and the cmd 35 mirror ───────────────────────────────────
+// Read the three exposure tokens (gain ordinal, ATIME, ASTEP) strictly. arg_long's
+// toInt() maps garbage to 0, and 0 is a valid gain (0.5x), so a typo would be
+// accepted rather than refused. `present` is false when `args` is empty, which is
+// how get_spec_raw tells "no one-shot requested" from "a bad one".
+static bool arg_spec_exposure(const String& args, ambit_calibration::SpecExposure* out,
+                              bool* present = nullptr) {
+  String trimmed = args;
+  trimmed.trim();
+  if (present) *present = trimmed.length() > 0;
+
+  uint32_t values[3] = {0};
+  int start = 0;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (start > (int)args.length()) return false;
+    int end = args.indexOf(',', start);
+    if (end < 0) end = args.length();
+    if (!ambit_calibration::parse_unsigned_value(args.substring(start, end).c_str(),
+                                                 ambit_calibration::SPEC_COUNT_MAX, &values[i])) {
+      return false;
+    }
+    start = end + 1;
+  }
+  if (!ambit_calibration::valid_spec_exposure(values[0], values[1], values[2])) return false;
+  out->gain  = (uint8_t) values[0];
+  out->atime = (uint8_t) values[1];
+  out->astep = (uint16_t) values[2];
+  return true;
+}
+
+static void put_spec_exposure(JsonVariant root, const ambit_calibration::SpecExposure& e) {
+  root["gain"]    = e.gain;
+  root["atime"]   = e.atime;
+  root["astep"]   = e.astep;
+  root["tint_ms"] = ambit_calibration::spec_tint_ms(e.atime, e.astep);
+}
+
+// get_spec_exp: the exposure cmd 35 and get_spec_raw measure at.
+static void cmd_get_spec_exp(const String& args, JsonVariant root) {
+  put_spec_exposure(root, spec_exposure_get());
+}
+
+// set_spec_exp,<gain>,<atime>,<astep>: persisted in NVS. The reply always carries
+// the exposure now in effect, so a refused write still tells the host what is set.
+static void cmd_set_spec_exp(const String& args, JsonVariant root) {
+  ambit_calibration::SpecExposure e = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+  if (!arg_spec_exposure(args, &e)) {
+    root["error"] = "bad_spec_exp";
+    root["saved"] = false;
+  } else {
+    const esp_err_t err = save_spec_exposure(e);
+    root["saved"] = (err == ESP_OK);
+    if (err != ESP_OK) {
+      root["error"]  = "spec_exp_save_failed";
+      root["detail"] = esp_err_to_name(err);
+    }
+  }
+  put_spec_exposure(root, spec_exposure_get());
+}
+
+// get_spec_raw[,<gain>,<atime>,<astep>]: cmd 35's reading under its field names.
+// Arguments are a one-shot exposure; an invalid one sets flags bit 4 and the
+// reading uses the configured exposure, exactly as cmd 35 does.
+static void cmd_get_spec_raw(const String& args, JsonVariant root) {
+  ambit_calibration::SpecExposure one_shot = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+  bool present = false;
+  const bool valid = arg_spec_exposure(args, &one_shot, &present);
+  const ambit_calibration::SpecRequestKind request =
+      !present ? ambit_calibration::SPEC_REQUEST_CONFIGURED
+    : valid    ? ambit_calibration::SPEC_REQUEST_ONE_SHOT
+               : ambit_calibration::SPEC_REQUEST_REFUSED;
+
+  core_spectrum_t m;
+  core_read_spectrum(&m, request, &one_shot);
+
+  root["atime"]     = m.raw.atime;
+  root["astep"]     = m.raw.astep;
+  root["gain_low"]  = m.raw.gain_low;
+  root["gain_high"] = m.raw.gain_high;
+  root["flags"]     = m.flags;
+  root["sat_mask"]  = m.raw.sat_mask;
+  root["clip_mask"] = m.tier.clip_mask;
+  JsonArray raw = root["raw"].to<JsonArray>();
+  for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; i++) raw.add(m.raw.raw[i]);
+  JsonArray chan = root["chan"].to<JsonArray>();
+  for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; i++) chan.add(m.tier.chan[i]);
+  root["par"]       = m.tier.par;
+  root["par_tier2"] = m.tier.par_tier2;
+}
+
 // ── measurement command (one streamed JSON value per envelope slot) ─────────
 // n-th comma token of `a` (token 0 is before the first comma).
 static long arg_long(const String& a, uint8_t n, long def = 0) {
@@ -247,6 +337,9 @@ void frontend_json_register() {
   ojii::on("temp",    cmd_temp);
   ojii::on("get_par", cmd_get_par);
   ojii::on("PAR",     cmd_PAR);
+  ojii::on("get_spec_exp", cmd_get_spec_exp);
+  ojii::on("set_spec_exp", cmd_set_spec_exp);
+  ojii::on("get_spec_raw", cmd_get_spec_raw);
   ojii::on("set_currents", cmd_set_currents);
   ojii::on("set_gains",    cmd_set_gains);
   ojii::on("get_currents", cmd_get_currents);

@@ -5,6 +5,7 @@
  * translation units pull this in twice (directly and via PAM.h). */
 #include "Adafruit_AS7341.h"
 #include "../pin_config.h"
+#include "../../calibration_math.h"
 
 #define PAR_COE1 -0.515
 #define PAR_COE2 0.801
@@ -28,51 +29,29 @@
 
 #define PAR_OFFSET 4
 
-/* Acquisition parameters dual_exposure() programs for every spectral read.
- * Full-scale ADC count is (SPEC_ATIME + 1) * (SPEC_ASTEP + 1) = 50000 — below
- * the 16-bit register ceiling, which is why *unscaled* counts always fit a
- * uint16 while the Spec_COE*-weighted ones overflow from ~11% of full scale
- * (Spec_COE1 = 12 wraps above 5461 counts). One definition so the parameters
- * reported to the host cannot drift from the ones actually programmed. */
-#define SPEC_ATIME 99
-#define SPEC_ASTEP 499
-#define SPEC_FULL_SCALE (((uint32_t) SPEC_ATIME + 1) * ((uint32_t) SPEC_ASTEP + 1))
-
-/* Integration-time tick, in MILLISECONDS. Three conventions are in circulation
- * (ams AN000633 and the correction workbook use ms; miniPar's firmware uses
- * seconds; cmd 35's original comment prescribed no tick at all). ms is the one
- * every published ams constant is expressed in — the dark offsets and the 721x10
- * reconstruction matrix both — so picking anything else means fixing up every
- * vendor number, in opposite directions for offsets and weights. Sanity anchor:
- * ATIME 99 / ASTEP 499 must give tint = 139 ms. */
-#define SPEC_TICK_MS 2.78e-3f
-
-/* Integration time in ms for a given ATIME/ASTEP pair. Takes the *reported*
- * values rather than the SPEC_* macros so the arithmetic stays correct if the
- * exposure ever stops being pinned — which is the whole reason cmd 35 puts them
- * on the wire. */
-static inline float spec_tint_ms(uint8_t atime, uint16_t astep) {
-    return ((float) atime + 1.0f) * ((float) astep + 1.0f) * SPEC_TICK_MS;
-}
-
-/* as7341_gain_t is an ORDINAL, not a multiplier: n means 0.5 * 2^n, so ordinal
- * 0 is 0.5x and ordinal 10 is 512x. Dividing counts by the enum value directly
- * would divide by ZERO at AS7341_GAIN_0_5X and be silently wrong at every other
- * setting except ordinal 2 — which happens to be the pinned AS7341_GAIN_2X, so
- * the mistake is invisible in every test at the current exposure. The wire
- * carries the ordinal (compact, and the host already derives a multiplier);
- * every divide goes through here. Lives in spec_meas rather than the vendored
- * Adafruit driver, whose own ordinal->multiplier switch is dead code. */
-static inline float as7341_gain_multiplier(uint8_t gain_ordinal) {
-    if (gain_ordinal > AS7341_GAIN_512X) gain_ordinal = AS7341_GAIN_512X;
-    return 0.5f * (float) (1UL << gain_ordinal);
-}
+/* Exposure. Gain, ATIME and ASTEP are no longer pinned: the constants, the range
+ * predicate, the tick and the full-scale and tint arithmetic all live in
+ * calibration_math.h (namespace ambit_calibration) so the host tests reach them.
+ *
+ * Two exposures are in use, and keeping them apart is what leaves every output
+ * unchanged by a user's setting:
+ *
+ *   - SPEC_EXPOSURE_DEFAULT (2x, ATIME 99, ASTEP 499: 139 ms, full scale 50000)
+ *     is where the legacy integer weights above were fitted. get_PAR() always
+ *     measures there, so cmd 31 and text/JSON PAR / get_par stay byte-identical.
+ *     Unscaled counts fit a uint16 at any exposure (the register is 16 bits);
+ *     the Spec_COE*-weighted words do not, which is why get_PAR() saturates them.
+ *   - The configured exposure, spec_exposure_get(), drives cmd 35 and its
+ *     text/JSON mirrors. Their tier 1 divides gain and integration time back
+ *     out, so chan[] and PAR do not move with it. */
 
 /* One spectral read in unscaled counts, plus the settings it was taken under.
- * A host needs gain/atime/astep to normalise counts across exposures, and will
- * need them per-measurement the day autoranging lands. We report what we wrote
- * rather than reading the registers back: getGain()/getATIME()/getASTEP() each
- * cost an I2C transaction to return a value we already know. */
+ * spec_acquire() programs the chip and fills these from the SAME exposure
+ * argument, so the header cannot drift from what was programmed; a failed
+ * register write is reported as a fault rather than read back. getGain() and
+ * friends would each cost an I2C transaction to return a value we already
+ * know, and could not catch a gain step that is merely inaccurate anyway (only
+ * an A-B-A comparison at two exposures can). */
 typedef struct {
     uint16_t raw[10];     // F1,F2,F3,F4,F5,F6,F7,F8,NIR,Clear — unscaled counts
     uint16_t astep;
@@ -81,13 +60,15 @@ typedef struct {
      * the SMUX setup functions are *named*. Both configurations sample Clear and
      * NIR, so the buffer holds two copies of each; SPEC_RAW_INDEX reports slots 8
      * and 9 from spec[11] and spec[10] — the HIGH read. So NIR and Clear divide
-     * by gain_high, not gain_low. Latent today (both banks run at 2X), a silent
-     * data error the moment autoranging makes them differ. */
+     * by gain_high, not gain_low. Latent while both banks run at one gain, a
+     * silent data error the moment autoranging makes them differ. */
     uint8_t  gain_low;    // as7341_gain_t ordinal for F1-F4
     uint8_t  gain_high;   // as7341_gain_t ordinal for F5-F8, NIR and Clear
     uint16_t sat_mask;    // bit i = channel i reached digital full scale
     bool     analog_saturated;  // AS7341 ASAT: pegged below digital full scale
-    bool     fault;       // an I2C channel read failed — treat the counts as junk
+    /* An exposure register write or a channel read failed, or data-ready never
+     * came: treat the counts as junk. */
+    bool     fault;
 } spec_raw_t;
 
 extern Adafruit_AS7341 as7341;
@@ -102,7 +83,18 @@ void AS_all_channel(uint16_t T1, uint16_t T2, uint16_t *spec);
 void AS_all_channel(uint16_t T1, uint16_t T2);
 double get_PAR();
 double get_PAR(uint16_t *spec);
-double get_PAR_raw(spec_raw_t *out);
+
+/* The exposure cmd 35 and its mirrors measure at. RAM only:
+ * save_spec_exposure() (nvs1) persists a value and then calls the setter, and
+ * an autogain loop can call it directly without wearing flash. Returns false
+ * and keeps the current value if the shared predicate rejects the new one. */
+ambit_calibration::SpecExposure spec_exposure_get();
+bool spec_exposure_set(const ambit_calibration::SpecExposure &exposure);
+
+/* One dual-bank read at `exposure`, in unscaled counts. sat_mask is computed
+ * against the 16-bit-capped full scale. Returns false, and sets out->fault, if
+ * a register write or channel read failed or data-ready never came. */
+bool spec_acquire(const ambit_calibration::SpecExposure &exposure, spec_raw_t *out);
 
 
 

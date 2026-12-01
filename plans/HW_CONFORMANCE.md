@@ -67,7 +67,7 @@ deterministic; do not expect data bytes to match.)
 | set_currents (2) | frame → `0xA1` |
 | config (10) | frame → `0xA1` |
 | get_spec (31) | `0xA1` + **24 B** + `0xF0` |
-| get_spec_raw (35) | `0xA1` + **80 B** + `0xF0`. Additive command — absent from any released build, so it has no `pre.bin` counterpart; verify the length and layout against §6 instead of diffing. |
+| get_spec_raw (35) | `0xA1` + **80 B** + `0xF0`. Additive command — absent from any released build, so it has no `pre.bin` counterpart; verify the length and layout against §6 instead of diffing. The ambyte sends request bytes 1-7 as zero, which means "configured exposure"; its reply must not change shape whatever exposure is configured. |
 | get_temp (32) | `0xA1` + **4 B** + `0xF0` |
 | get_info (33,2) | `0xA1` + **`sizeof(ambit_fw_info_t)` B** + `0xF0` |
 | get_temp_raw (34) | `0xA1` + **14 B** + `0xF0` |
@@ -109,19 +109,21 @@ sane. Minimum sequence:
 - [ ] **get_spec (cmd 31)** / **get_temp (cmd 32)** / **get_temp_raw (cmd 34)** — correct
       byte counts (24 / 4 / 14), values sane (temp ≈ ambient °C).
 - [ ] **get_spec_raw (cmd 35)** — 80 B, layout per §6. Check, under both dim and bright
-      illumination:
+      illumination, first at the **default exposure** (no `spec_exp` key stored, or
+      `set_spec_exp,2,99,499`):
       - `format == 1`; `atime == 99`, `astep == 499`, `gain_low == gain_high == 2`
-        (`AS7341_GAIN_2X`) — these echo what the firmware programs, so a mismatch means
-        `dual_exposure()` and the reported metadata have drifted apart.
-      - **every `raw[i] ≤ (atime+1) × (astep+1)` = 50000.** A count above full scale means
-        the channel remap or the read length is wrong. `raw[i]` must never wrap — that is
-        the original purpose of the command.
-      - `sat_mask` names exactly the channels at 50000, and `flags` bit0 == (`sat_mask` !=
-        0). Both clear in shade.
+        (`AS7341_GAIN_2X`). The header and the programmed exposure come from one value
+        (`spec_acquire`), so a mismatch here means the configured exposure is not what
+        `get_spec_exp` reports.
+      - **every `raw[i] ≤ min(65535, (atime+1) × (astep+1))`** — 50000 at the default. A
+        count above full scale means the channel remap or the read length is wrong.
+        `raw[i]` must never wrap — that is the original purpose of the command.
+      - `sat_mask` names exactly the channels at full scale, and `flags` bit0 == (`sat_mask`
+        != 0). Both clear in shade.
       - **Recompute the whole chain host-side from `raw[]` plus cmd 33/4 and compare** —
         this is the load-bearing check, and the reason `raw[]` stays on the wire:
 
-            tint_ms = (atime+1) × (astep+1) × 2.78e-3          → 139.0 at the pinned exposure
+            tint_ms = (atime+1) × (astep+1) × 2.78e-3          → 139.0 at the default exposure
             gain(i) = 0.5 × 2^ordinal                          → 2.0 at AS7341_GAIN_2X
                       (gain_low for i = 0..3; gain_high for i = 4..9, NIR and Clear included)
             s[i]    = max(0, raw[i]/(gain(i)×tint_ms) − spec_offset[i])
@@ -139,13 +141,39 @@ sane. Minimum sequence:
         miniPar seed, and bit9 (tier-3 stored) is 0 on any device that has not been swept.
         Confirm bit9 flips to 1 after `set_par_slope` and stays 1 across a reboot — that is
         the round-trip through NVS key presence. See `plans/AMBIT_COMMAND35_SPECPAR.md` §5a.
-      - `flags` bit3 (acquisition fault) clear on every read. If it is ever set, an I²C
-        channel read failed and the counts are junk.
+      - `flags` bit3 (acquisition fault) clear on every read. If it is ever set, an exposure
+        register write, the data-ready wait or an I²C channel read failed, and the counts
+        are junk. `flags` bit4 (one-shot refused) clear on every mode-0 frame.
       - cmd 35's `par` no longer equals cmd 31's `par`, and must not be compared to it.
         cmd 31 keeps `spec_coef` × the legacy integer-weight sum; cmd 35 reports the
-        three-tier value. Cross-check the *counts* instead: `raw[i] × Spec_COE_i`
-        reproduces cmd 31's word wherever that word is below 65535 (weights
-        12,10,11,10,10,9,7,4,1,1 for F1..F8,NIR,Clear).
+        three-tier value. Cross-check the *counts* instead: `raw[i] × Spec_COE_i` from a
+        **default-exposure** cmd 35 reproduces cmd 31's word wherever that word is below
+        65535 (weights 12,10,11,10,10,9,7,4,1,1 for F1..F8,NIR,Clear).
+- [ ] **Configurable exposure** (`set_spec_exp` / `get_spec_exp`, cmd 35 one-shot):
+      - `set_spec_exp,6,99,499` → `Spectral exposure saved and verified`; `get_spec_exp` →
+        `spec_exp:6,99,499`; a mode-0 cmd 35 reports gain 6 and the host recompute still
+        matches; reboot and both still say 6/99/499.
+      - Out-of-range values (`11,99,499`, `2,256,499`, `2,99,3600`, `2,0,998`, `2,0,65535`,
+        non-numeric, missing token) answer `Spectral exposure rejected` and leave the stored
+        exposure unchanged.
+      - **cmd 31 independence.** With gain 6 stored, cmd 31's words still match `raw[i] ×
+        Spec_COE_i` from a default-exposure one-shot (a gain-6 read would be ~16× larger),
+        and cmd 31 still takes ~280 ms. Text `PAR` / `get_par` follow cmd 31.
+      - **One-shot.** cmd 35 with `cmd[1]=1, cmd[2]=4, cmd[3]=49, cmd[4..5]=499` reports
+        4/49/499 with bit4 clear; `get_spec_exp` is unchanged and the next mode-0 frame is back
+        at the stored exposure. Gain 11, ASTEP 65535, 999 steps, mode 2 and a non-zero byte 6
+        are each measured at the stored exposure with **bit4 set**. Text and JSON
+        `get_spec_raw,<gain>,<atime>,<astep>` behave the same.
+      - **Limits.** A one-shot at ATIME 99 / ASTEP 3599 (1 s per bank) answers in ~2 s with
+        full scale capped at 65535; ATIME 0 / ASTEP 999 (2.78 ms) answers without a fault.
+      - **Fault path.** With the AS7341 not answering (unpopulated, or its I²C lines
+        disconnected), cmd 35 answers within the bounded wait with bit3 set instead of
+        hanging the command loop.
+      - **Invariance (lamp acceptance).** Steady lamp, dim and medium. Step gain 0.5×, 2×, 8×,
+        32×, 128×, 512× at 139 ms, then integration 28/139/500/1000 ms at 2×, with one-shot
+        reads interleaved A-B-A against the default. Dropping saturated or clipped readings,
+        `par` must agree with the default within 3 % and each `chan[i]` within 5 % where its
+        raw count is ≥ 200. Record a dark frame per setting.
 - [ ] **cmd 35 against an image that predates it** — an older AMBIT must simply not answer
       (unknown opcodes fall into `default:` and write nothing), so the host takes its full
       read timeout. This is why a host must not probe blind.
@@ -201,8 +229,26 @@ behaviour, at the cost of re-diverging from the text path.
 
 ## 6. Reference — `get_spec_raw` (cmd 35) payload layout
 
-Request is the standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`; the remaining seven
-bytes are unused. Response is `0xA1` + **80 B** + `0xF0`.
+Request is the standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`. Response is `0xA1` +
+**80 B** + `0xF0`, whatever the request bytes say.
+
+| Byte | Meaning |
+|---|---|
+| `cmd[1]` | mode: `0` = configured exposure (`set_spec_exp`, NVS), `1` = one-shot |
+| `cmd[2]` | gain ordinal (one-shot only) |
+| `cmd[3]` | ATIME (one-shot only) |
+| `cmd[4..5]` | ASTEP, little-endian (one-shot only) |
+| `cmd[6..7]` | reserved, must be 0 |
+
+All-zero is mode 0, which is what the ambyte and the Calibratron send, so neither changes
+behaviour. A one-shot never writes NVS or changes the configured exposure. An unknown mode,
+an exposure outside the bounds below, or a non-zero reserved byte is measured at the
+configured exposure with `flags` bit4 set.
+
+Bounds, shared by the setter, the NVS loader and the one-shot: gain ordinal 0-10, ATIME
+0-255, ASTEP 0-65534 (65535 is reserved), and `(atime+1) × (astep+1)` between 1000 and
+360000 — 2.78 ms to 1 s per bank, so a reading stays inside every host's 5 s reply timeout.
+cmd 31 ignores all of this and always measures at 2× / 99 / 499.
 
 Unlike the cmd 33 structs 1/2/3 — which are frozen at 140/48/248 bytes because they are
 `memcpy`'d straight out of ESP32-default-aligned C structs — this payload is assembled
@@ -212,11 +258,11 @@ both sides without `__attribute__((packed))`. All multi-byte fields are little-e
 | Off | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 1 | `format` | `= 1`. Bump only on a layout change; a host must reject unknown values rather than guess. The 32-byte layout this replaced was never released, so value 1 was never observed meaning anything else. |
-| 1 | 1 | `atime` | As programmed (99). |
+| 1 | 1 | `atime` | The exposure this reading was taken at (99 at the default): the one-shot if accepted, else the configured one. |
 | 2 | 1 | `gain_low` | `as7341_gain_t` **ordinal** 0-10 for the **F1-F4** bank. `2` = `AS7341_GAIN_2X`. |
-| 3 | 1 | `gain_high` | Same enum, the **F5-F8 + NIR + Clear** bank. Equal to `gain_low` today; the two diverge if autoranging is added. |
-| 4 | 2 | `astep` | u16, as programmed (499). |
-| 6 | 2 | `flags` | **Two zones with opposite polarity, one per byte.** Low byte = conditions, 1 means attention: bit0 = a channel hit digital full scale; bit1 = a channel clipped at its dark offset; bit2 = AS7341 analog saturation (ASAT); bit3 = acquisition fault (an I²C channel read failed); bits 4-7 reserved. High byte = calibration, 1 means confirmed: bit8 = `par_weight` is an ambit fleet fit (0 = borrowed miniPar seed); bit9 = tier-3 slope/intercept stored for this device (0 = never swept); bits 10-15 reserved. An all-zero word means "no fault, nothing confirmed" — the safe reading. Never treat an unset high bit as trustworthy. |
+| 3 | 1 | `gain_high` | Same enum, the **F5-F8 + NIR + Clear** bank. Equal to `gain_low` today (one gain programs both banks); the two diverge if autoranging is added. |
+| 4 | 2 | `astep` | u16, same source as `atime` (499 at the default). |
+| 6 | 2 | `flags` | **Two zones with opposite polarity, one per byte.** Low byte = conditions, 1 means attention: bit0 = a channel hit digital full scale; bit1 = a channel clipped at its dark offset; bit2 = AS7341 analog saturation (ASAT); bit3 = acquisition fault (an exposure register write, the data-ready wait or an I²C channel read failed); bit4 = requested one-shot refused, reading taken at the configured exposure; bits 5-7 reserved. High byte = calibration, 1 means confirmed: bit8 = `par_weight` is an ambit fleet fit (0 = borrowed miniPar seed); bit9 = tier-3 slope/intercept stored for this device (0 = never swept); bits 10-15 reserved. An all-zero word means "no fault, nothing confirmed" — the safe reading. Never treat an unset high bit as trustworthy. |
 | 8 | 2 | `sat_mask` | u16, bit i = channel i reached digital full scale. |
 | 10 | 2 | `clip_mask` | u16, bit i = channel i clipped at its dark offset. `0x03FF` on a dark frame is normal. |
 | 12 | 20 | `raw[10]` | u16 × 10, **unscaled** counts in wavelength order: F1, F2, F3, F4, F5, F6, F7, F8, NIR, Clear. |
@@ -224,12 +270,14 @@ both sides without `__attribute__((packed))`. All multi-byte fields are little-e
 | 72 | 4 | `par` | f32, goal B: `par_slope × par_tier2 + par_intercept`. |
 | 76 | 4 | `par_tier2` | f32, goal B before slope/intercept — the quantity a Li-250A intensity sweep regresses against. |
 
-**Normalisation.** Full scale is `(atime + 1) × (astep + 1)` = 50000, which is why `raw[]`
-cannot overflow its `uint16`. The firmware's own chain, which a host must be able to
-reproduce exactly from `raw[]` plus cmd 33/4:
+**Normalisation.** Full scale is `min(65535, (atime + 1) × (astep + 1))` — 50000 at the
+default. `raw[]` cannot overflow its `uint16` because the channel registers are 16 bits;
+the cap matters above 65535 steps (182 ms), where the uncapped product is a count no
+channel can reach and saturation would go unreported. The firmware's own chain, which a
+host must be able to reproduce exactly from `raw[]` plus cmd 33/4:
 
 ```
-tint_ms = (atime + 1) × (astep + 1) × 2.78e-3      MILLISECONDS — 139.0 at the pinned exposure
+tint_ms = (atime + 1) × (astep + 1) × 2.78e-3      MILLISECONDS — 139.0 at the default exposure
 gain(i) = 0.5 × 2^ordinal                          gain_low for i = 0..3, gain_high for i = 4..9
 x[i]    = raw[i] / (gain(i) × tint_ms)             tier 1, basic counts
 s[i]    = max(0, x[i] − spec_offset[i])            clip -> clip_mask bit i
@@ -242,8 +290,8 @@ Three things this gets right that are easy to get wrong:
 
 - **The gain bytes are enum ordinals, not multipliers.** `n` means `0.5 × 2ⁿ`, so ordinal 0
   is 0.5× — using the byte directly would divide by *zero*. Ordinal 2 = multiplier 2 is the
-  enum's only fixed point, which is exactly the pinned value, so the mistake is invisible
-  until autoranging.
+  enum's only fixed point, which is exactly the default, so the mistake is invisible until
+  a non-default exposure is configured.
 - **NIR and Clear divide by `gain_high`.** Both SMUX configurations sample Clear and NIR, so
   the driver buffer holds two copies; the reported slots 8 and 9 come from the **high** read.
 - **The tick is milliseconds.** Every published ams constant — the dark offsets and the
@@ -317,6 +365,7 @@ touches `run_esp.cpp` or `data_utils.cpp`'s FSM (Step 5 onward).
 | 2026-08-17 | **cmd 35 redefined as the three-tier spectral/PAR command (branch `fix/spec_overflow`).** Its 32-byte payload was never released (no tag contains it, it is not on `main`, and the ambyte's `ambit_protocol.h` has no opcode 35), so it was rewritten in place rather than adding a cmd 36. Now `0xA1` + **80 B** + `0xF0`: adds `sat_mask`/`clip_mask`, `chan[10]` (goal A) and `par`/`par_tier2` (goal B), and `par` becomes `par_slope × tier2 + par_intercept` instead of the legacy `spec_coef` product — so the old "cmd 35 par == cmd 31 par" check is gone. Firmware now normalises by gain **multiplier** (the wire byte is an ordinal, `0.5 × 2ⁿ`) and by integration time in **ms**; NIR/Clear divide by `gain_high`, and three in-repo comments that said `gain_low` were corrected. New **cmd 33 subtype 4** returns the five calibration vectors (132 B) so a host can recompute and verify the chain from `raw[]`. Five text setters (`set_spec_offset`/`set_spec_sens`/`set_par_weight`/`set_par_slope`/`set_par_icept`) and `get_spec_cal` added; the vectors live outside `ambit_calibration_info_t`, so **cmd 33/1 stays 140 B**. cmd 31, `spec_coef` and the pinned exposure are untouched. | A + B — A must show cmd 31 framing byte-identical; B runs the rewritten cmd 35 rows, cmd 33/4, and the calibration write round-trip. **First hardware verification of cmd 35 in any form** — the 32-byte layout never passed this gate, so there is no baseline to preserve. | ✅ **PASSED 2026-08-24** on AH33 (COM18) — see the row below |
 | 2026-08-24 | **Execution record for the 2026-08-17 change.** Ran on AH33 over UART0 at 115200 8N1, driving the binary FSM from a host harness. **Test A**: the pre-change image (v1.1.4, built Aug 7 2026) was captured first, then the post-change image (`main` @ `d252c4e`) flashed and re-captured. `cmd 31` is **byte-identical across the change** — words `[0,10,22,20,30,27,21,12,1,10]`, `par` 3.378 in both — and `cmd 32`/`cmd 34`/`cmd 33/1,2,3` framing is unchanged at 4/14/**140**/48/248 B. The 140 B settles the `~136 B` figure this document and MERGE_PLAN §14 quoted: hardware says 140. **Pre-change negatives** (only testable against an image predating cmd 35, so this was the one opportunity): `cmd 35` drew **no reply at all**, `cmd 33/4` and `cmd 33/9` each answered a **bare `0xF0`**, and text `get_spec_cal` answered `BAD COMMAND` — confirming both the `default:` silence that forbids blind probing and the `else` branch that makes subtype 4 additive. **Test B**: `cmd 35` = 80 B, `format` 1, `atime` 99, `astep` 499, `gain_low`=`gain_high`=2, `tint` **139.000 ms**, every `raw[i]` ≤ 50000, `sat_mask` exact, `flags` bit0/bit1 consistent with the masks, bit3 clear, bit8 = 0. The load-bearing **host-side recompute from `raw[]` + cmd 33/4 reproduced `chan[]` to 3.5e-08 absolute (3.4e-08 relative) and `par_tier2`/`par` to 1.25e-07** — the full tier-1/goal-A/goal-B chain, the per-bank gain mapping and the ms tick are all confirmed against an independent implementation. `clip_mask` = `0x0003` in dim light and matched the recompute exactly (F1 at 0 counts and F2 at 1 count both floor below their ams offsets). `raw[i] × Spec_COE_i` reproduced cmd 31's ten words exactly. `cmd 33/4` = 132 B, `format` 1, mirrored by `get_spec_cal`. **Setters**: `set_par_slope` accepted with "saved and verified"; a zero slope, a `spec_sens` vector containing a zero, and a non-numeric slope were each **rejected with a message and left NVS unchanged**; written values survived a reboot, and `flags` bit9 set on write and remained set across the reboot — the NVS-key-presence round-trip of §5a. | A + B | ✅ **PASSED — 31/32 checks.** The single non-pass was a harness precondition, not firmware: an earlier aborted run had already stored `par_slope`, so bit9 was legitimately set before the "unswept device" check ran. Device state restored to `par_slope` 1.0 / `par_intercept` 0.0 afterwards. **Illuminated pass, same session, room lamp on the spectral window — 12/12:** counts rose from a peak of 10 to **196** (0.4 % of full scale), and critically `clip_mask` came back **`0x0000`** with `flags` bit1 clear. Together with the dim reading's `0x0003` that exercises **both branches of the offset clip** — the only nonlinearity in the chain — on hardware. The recompute held at ~20× the signal (`chan[]` to 4.1e-08 relative, `par_tier2`/`par` to 4.9e-08), the exposure stayed pinned, and `raw[i] × Spec_COE_i` again reproduced cmd 31's words exactly (`[84,450,275,600,910,882,588,168,11,196]`). **Still not covered** — a room lamp is nowhere near enough: (1) **saturation** (`sat_mask` non-zero, `flags` bit0 set) needs a channel at ≥ 50000 counts, ~250× the observed peak; (2) the **saturate-vs-wrap fix** that motivated the original change needs `raw × Spec_COE > 65535`, i.e. F1 above 5461 counts against the 7 observed — ~780×. Both want direct sunlight or a horticultural/photographic lamp at the window, not room lighting. Note the actinic LED can never serve here: the AS7341 measures **incident/ambient** light while that LED illuminates the leaf, so no drive level raises these counts — do not retry via `cmd 4`. Other gaps carried forward: (2) the strict **sniffer byte-trace** for Test A, still unrun for want of a logic analyzer — the length/layout comparison stood in for it, as §2 permits; (3) **runs `cmd 20`/`cmd 21`** and the FSM array round-trip, which need a host that impersonates the ambyte's array handshake; (4) `cmd 6` baseline and `cmd 37` metadata, deliberately skipped to preserve stored calibration. |
 | 2026-09-03 | **openJII generic command object + `INFO`** — `openjii_proto` answers `{"command":"<name>"[,"params":"…"]}` with one bare `{"status":"success","data":…}` / `{"status":"error","error":"…"}` line (no `7A1E3AA1`); `frontend_json` registers `INFO` (device_name, device_type `ambit`, device_id = eFuse MAC, firmware_version, capabilities). This is the app's second identification probe (`identify-device.ts`); before, it fell into the envelope writer and the app bound a raw generic connector whenever the `hello` probe was polluted (boot banner after a DTR/RTS reset on port open, `BAD COMMAND` after a sleep wake). Also (`cc5d18e`) the console token now ends at `\n` (`Serial_Input_Chars(choose, ":,\n", …)`): it was framed by 200 ms of silence alone, so a second line inside that window was glued onto the first (`hello\r\n` + `{"command":"INFO"}\n` → token `hello{"command"` → BAD COMMAND, JSON never reached the envelope router; same for the ambyte `uart_query` priming newline, which is why no JSON ever answered through that tool on 1.1.5). Binary path, router branches, envelope shapes untouched. | Text/JSON path + weak A (binary ping/info/temp/spec re-driven) | ✅ PASSED 2026-09-03 on two AMBITs (AD81 `3C:DC:75:0D:FD:20`, AD89 `3C:DC:75:0E:02:B8`) OTA'd via the ambyte (`ambit_ota all http://…/firmware.bin`, image confirmed, rollback cancelled), driven from the ambyte console over the FFC after `lua stop` + `ambit_dl <ch> run`: `hello` → `NEW AD81 Ready FW:1.1.4-5-gcc5d18e`; `{"command":"INFO"}` → one 142-byte `{"status":"success","data":{"device_name":"AD81","device_type":"ambit","device_id":"3C:DC:75:0D:FD:20","firmware_version":"1.1.4-5-gcc5d18e"}}`; `{"command":"nope"}` → one `status=error` line; `[{"label":"hello"}]` → envelope + `7A1E3AA1`; text `temp` → 3 tab floats; binary `ping_uart`, `ambit_info <ch> 2` (48 B, MAC, size), `ambit_temp`, `ambit_spec` OK; Lua MPF/SS measurements stored after the OTA. Control: the same JSON queries on the still-1.1.5 unit timed out (only `hello` answered). Caveat learned: after binary traffic the AMBIT is BINARY-latched and light-sleeps; the ambyte text tool's single priming newline does not reliably wake it (the wake eats the in-flight line), so reset the unit (`ambit_dl <ch> run`) or use the binary wake before text queries — frozen behaviour, not a regression. Still ☐: (4) Android openJII app over the USB-C bridge: cold plug → family `ambit` (not `generic`), measurement runs; repeat after `reboot` and after 30 s idle; (5) desktop Chrome Web Serial same. |
+| 2026-12-01 | **Configurable AS7341 exposure (branch `feat/spectrometer-autogain`).** Gain / ATIME / ASTEP settable over text (`set_spec_exp`, `get_spec_exp`) and JSON, persisted in NVS key `spec_exp`, used by cmd 35 and its new text/JSON mirror `get_spec_raw`. cmd 35 request bytes 1-7 now carry an optional **one-shot** exposure (mode byte 0 = configured, which is what every host already sends); `flags` bit4 = one-shot refused; bit3 also covers a failed exposure register write. The cmd 35 header and the programmed exposure come from one value (`spec_acquire`); `get_PAR_raw()` removed. Full scale capped at 65535 for `sat_mask`. Data-ready wait bounded (was infinite). **cmd 31 and text/JSON `PAR`/`get_par` always measure at 2×/99/499** whatever is stored — byte-identical. The tier-3 loop moved verbatim into `ambit_calibration::spec_tier_chain`; a host test holds it bit-identical to the old inline loop. | A (cmd 31/35 framing) + B (cmd 35 rows and the new "Configurable exposure" rows) | ☐ pending HW |
 
 **Focused check for sweep-#4 inc 1** (the send block is shared by both transports, so verify
 both halves):

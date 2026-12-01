@@ -186,8 +186,15 @@ Recorded here so the implementation does not relitigate them.
 
 ## 5. The rewritten cmd 35 payload
 
-Request unchanged: standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`, remaining seven
-bytes unused. Response becomes `0xA1` + **80 B** + `0xF0`.
+Request: standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`. Response becomes `0xA1` +
+**80 B** + `0xF0`.
+
+*Amended 2026-12-01 (configurable exposure).* The seven request bytes after the opcode now
+carry an optional one-shot exposure: `cmd[1]` mode (0 = configured exposure, 1 = one-shot),
+`cmd[2]` gain ordinal, `cmd[3]` ATIME, `cmd[4..5]` ASTEP little-endian, `cmd[6..7]` reserved
+0. All-zero is mode 0, which is what every host already sends. An invalid request is
+measured at the configured exposure and sets `flags` bit4. The configured exposure is set
+with `set_spec_exp` and stored in NVS; see `plans/HW_CONFORMANCE.md` §6 for the bounds.
 
 Byte-explicit and naturally aligned (u16 on even offsets, f32 on multiples of 4), so it is
 padding-free without `__attribute__((packed))` and without inheriting the ESP32-default-
@@ -204,8 +211,11 @@ alignment coupling that froze the cmd 33 structs at 140/48/248. All fields littl
                           bit0 = any channel at digital full scale   (== sat_mask  != 0)
                           bit1 = any channel clipped at its dark offset (== clip_mask != 0)
                           bit2 = analog saturation reported by the AS7341 (ASAT, STATUS2)
-                          bit3 = acquisition fault (I2C read failed or sensor absent)
-                          bits 4-7 reserved, sent as 0
+                          bit3 = acquisition fault (I2C read failed or sensor absent;
+                                 since 2026-12-01 also a failed exposure register
+                                 write or a data-ready timeout)
+                          bit4 = requested one-shot exposure refused (2026-12-01)
+                          bits 5-7 reserved, sent as 0
                         high byte = calibration, 1 means confirmed:
                           bit8 = par_weight is an ambit fleet fit (0 = borrowed seed)
                           bit9 = tier-3 slope/intercept stored for this device
@@ -804,12 +814,15 @@ structural changes.
   `chan[]` are sufficient; the reconstruction is a fixed linear map the host applies.
 - **Do not change cmd 31 or `spec_coef`.** Deployed devices cannot negotiate. Cmd 31 is in
   the shipped Ambyte's `ambit_protocol.h`; the rewrite must leave it byte-identical.
-- **Do not change the pinned exposure in this work.** Cmd 35 dividing by the *reported*
-  exposure is what makes auto-ranging possible later; actually adding auto-ranging is
-  separate work. Consequence: `gain_low` and `gain_high` cannot differ today
-  (`dual_exposure(AS7341_GAIN_2X, AS7341_GAIN_2X, ...)`, and `dual_exposure` has no
-  prototype in the header), so the per-bank divisor cannot be exercised with unequal gains
-  on hardware. Get the mapping right by reading §8, not by testing.
+- ~~**Do not change the pinned exposure in this work.**~~ *Superseded 2026-12-01.* The
+  exposure is now configurable (`set_spec_exp`, NVS, plus a per-reading one-shot in the cmd
+  35 request bytes), exactly as this item anticipated: cmd 35 already divided by the
+  *reported* exposure, so tier 1 absorbs it and no coefficient changed. cmd 31 and the
+  legacy `PAR`/`get_par` verbs still always measure at 2× / ATIME 99 / ASTEP 499. One gain
+  still programs both banks, so `gain_low` and `gain_high` remain equal on hardware; the
+  per-bank divisor is now exercised with unequal gains by the host test
+  (`test_spec_exposure_invariance` in `test/calibration/test_main.cpp`). Autoranging itself
+  is still separate work.
 - **Do not extend `ambit_calibration_info_t`.** See decision 2 and §6. The struct is not
   sacred — both repos are in development and a coordinated reflash is available — but an
   un-updated Ambyte handed a longer response reads its 140 bytes correctly and then *scans*

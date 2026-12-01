@@ -246,6 +246,11 @@ esp_err_t save_spec_sens(const float values[ambit_calibration::SPEC_CHANNEL_COUN
 esp_err_t save_par_weight(const float values[ambit_calibration::SPEC_CHANNEL_COUNT]);
 esp_err_t save_par_slope(float value);
 esp_err_t save_par_intercept(float value);
+/* AS7341 exposure for cmd 35 and its text/JSON mirrors (NVS key "spec_exp").
+ * Validated with the same predicate the loader and the cmd 35 one-shot use; the
+ * runtime exposure moves only after NVS confirms the write. cmd 31 and the
+ * legacy PAR verbs ignore it. */
+esp_err_t save_spec_exposure(const ambit_calibration::SpecExposure &exposure);
 uint32_t apply_adpd_calibration(uint8_t channel, uint32_t sample);
 
 #endif // _NVS1_H_

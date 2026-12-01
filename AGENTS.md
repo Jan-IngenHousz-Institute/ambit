@@ -87,6 +87,10 @@ element. Rules:
   sees normalized values.
 - The cmd 33/2 fw-info struct is 48 bytes with fixed offsets; `hw_rev` lives in the
   first formerly-reserved byte (old readers never looked at it). Do not move fields.
+- cmd 31 (and text/JSON `PAR`/`get_par`) always measures the AS7341 at 2× / ATIME 99 /
+  ASTEP 499: its integer weights and `spec_coef` were fitted there. Only cmd 35 and
+  `get_spec_raw` use the configurable exposure (`set_spec_exp`). cmd 35 request bytes 1-7
+  all zero mean "configured exposure"; that is what the Ambyte sends.
 - Any change to the binary path or the router re-runs `plans/HW_CONFORMANCE.md`.
 - UART0 doubles as the log console; setup silences all ESP logging, and nothing may
   `printf` outside explicit console replies — ASCII in front of a binary frame breaks

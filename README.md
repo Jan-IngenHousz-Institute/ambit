@@ -242,6 +242,31 @@ The field-facing paths apply the stored calibration consistently:
 Calibration acquisition and the raw PAR endpoints remain uncorrected on
 purpose: the Calibratron needs those raw observations to derive coefficients.
 
+### AS7341 exposure
+
+The spectral sensor's gain, ATIME and ASTEP are configurable for the three-tier
+reading (binary command 35 and the text/JSON `get_spec_raw` mirror). Tier 1
+divides each count by the gain and integration time the reading reports, so
+`chan[]` and `par` do not depend on the setting; a dim scene can use a higher
+gain or a longer integration for resolution.
+
+| command | reply |
+|---|---|
+| `set_spec_exp,<gain>,<atime>,<astep>` | `Spectral exposure saved and verified` / `rejected` / `save failed: <err>`; stored in NVS key `spec_exp` |
+| `get_spec_exp` | `spec_exp:<gain>,<atime>,<astep>` then `tint_ms:<ms>`; older images answer `BAD COMMAND` |
+| `get_spec_raw[,<gain>,<atime>,<astep>]` | the cmd 35 reading as labelled lines; the optional arguments are a one-shot exposure |
+
+Gain is the `as7341_gain_t` ordinal (0 = 0.5× … 10 = 512×). Bounds: ATIME
+0-255, ASTEP 0-65534, and `(atime+1)·(astep+1)` between 1000 and 360000
+(2.78 ms to 1 s per bank). The same commands exist on the JSON envelope.
+Command 35 also accepts a one-shot exposure in its request bytes; see
+[`plans/HW_CONFORMANCE.md`](plans/HW_CONFORMANCE.md) §6.
+
+Binary command 31 and text/JSON `PAR` / `get_par` always measure at the
+default 2× / ATIME 99 / ASTEP 499 (139 ms), whatever is stored: their integer
+weights and `spec_coef` were fitted there, and deployed Ambytes cannot be told
+about any other exposure.
+
 Binary command 6 retains its deployed silent acknowledgement contract: it
 always returns `ESP_CMD_DONE` followed by `ESP_CMD_END`, with no payload or
 success/failure status byte. Acquisition, sensor, timeout, validation, or NVS

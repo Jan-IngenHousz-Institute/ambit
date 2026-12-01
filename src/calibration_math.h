@@ -118,17 +118,248 @@ inline bool par_weight_is_unset(const float values[SPEC_CHANNEL_COUNT]) {
     return true;
 }
 
+// ── AS7341 exposure: gain, ATIME, ASTEP ─────────────────────────────────────
+// Integration time per SMUX bank is (ATIME+1) * (ASTEP+1) ticks of 2.78 us.
+//
+// Two exposures are in use. SPEC_EXPOSURE_DEFAULT is the one the firmware
+// shipped pinned to, and the legacy PAR path (binary cmd 31, text and JSON
+// PAR / get_par) always measures there: its integer weights were fitted at that
+// exposure, and deployed Ambytes have no way to be told about any other. cmd 35
+// and its text/JSON mirrors measure at the configured exposure instead, and
+// tier 1 below divides gain and integration time back out, so chan[] and PAR do
+// not depend on which exposure took the reading.
+
+// as7341_gain_t ordinal of AS7341_GAIN_512X. Restated rather than included so
+// this header stays host-compilable without the vendored Adafruit driver.
+constexpr uint8_t SPEC_GAIN_ORDINAL_MAX = 10;
+
+constexpr uint8_t SPEC_DEFAULT_GAIN = 2;       // AS7341_GAIN_2X
+constexpr uint8_t SPEC_DEFAULT_ATIME = 99;
+constexpr uint16_t SPEC_DEFAULT_ASTEP = 499;   // 139 ms, full scale 50000
+
+constexpr uint32_t SPEC_ATIME_MAX = 255;
+constexpr uint32_t SPEC_ASTEP_MAX = 65534;     // the datasheet reserves 65535
+
+// Bounds on (ATIME+1)*(ASTEP+1), the integration time per bank.
+//
+// Lower, 1000 steps = 2.78 ms: full scale is 1000 counts there, so one count is
+// already 0.1 % of range. Going shorter trades resolution for headroom that the
+// 0.5x gain provides more cheaply.
+//
+// Upper, 360000 steps = 1.0 s: a reading is two integrations (one per SMUX bank)
+// and every host gives up on the reply after 5 s: the Ambyte
+// (device_commands.c), the openJII driver (DEFAULT_TIMEOUT) and the Calibratron
+// (AmbitLink.spec_raw). Two seconds of integration leaves room for the bounded
+// data-ready waits in spec_meas.cpp.
+constexpr uint32_t SPEC_EXPOSURE_STEPS_MIN = 1000;
+constexpr uint32_t SPEC_EXPOSURE_STEPS_MAX = 360000;
+
+// The channel data registers are 16 bits wide.
+constexpr uint32_t SPEC_COUNT_MAX = 0xFFFF;
+
+/* Integration-time tick, in MILLISECONDS. Three conventions are in circulation
+ * (ams AN000633 and the correction workbook use ms; miniPar's firmware uses
+ * seconds; cmd 35's original comment prescribed no tick at all). ms is the one
+ * every published ams constant is expressed in (the dark offsets and the 721x10
+ * reconstruction matrix both), so picking anything else means fixing up every
+ * vendor number, in opposite directions for offsets and weights. Sanity anchor:
+ * ATIME 99 / ASTEP 499 must give tint = 139 ms. */
+constexpr float SPEC_TICK_MS = 2.78e-3f;
+
+struct SpecExposure {
+    uint8_t gain;     // as7341_gain_t ordinal, applied to both SMUX banks
+    uint8_t atime;
+    uint16_t astep;
+};
+
+constexpr SpecExposure SPEC_EXPOSURE_DEFAULT = {
+    SPEC_DEFAULT_GAIN, SPEC_DEFAULT_ATIME, SPEC_DEFAULT_ASTEP};
+
+inline bool same_spec_exposure(const SpecExposure &a, const SpecExposure &b) {
+    return a.gain == b.gain && a.atime == b.atime && a.astep == b.astep;
+}
+
+inline uint32_t spec_exposure_steps(uint8_t atime, uint16_t astep) {
+    return (static_cast<uint32_t>(atime) + 1U) * (static_cast<uint32_t>(astep) + 1U);
+}
+
+// Takes uint32_t so a text or JSON value is range-checked here before anything
+// narrows it: 256 must be refused as an ATIME, not wrapped to 0. The ranges are
+// tested before the product so the multiplication cannot overflow.
+inline bool valid_spec_exposure(uint32_t gain, uint32_t atime, uint32_t astep) {
+    if (gain > SPEC_GAIN_ORDINAL_MAX || atime > SPEC_ATIME_MAX ||
+        astep > SPEC_ASTEP_MAX) {
+        return false;
+    }
+    const uint32_t steps = spec_exposure_steps(static_cast<uint8_t>(atime),
+                                               static_cast<uint16_t>(astep));
+    return steps >= SPEC_EXPOSURE_STEPS_MIN && steps <= SPEC_EXPOSURE_STEPS_MAX;
+}
+
+inline bool valid_spec_exposure(const SpecExposure &exposure) {
+    return valid_spec_exposure(exposure.gain, exposure.atime, exposure.astep);
+}
+
+/* ADC full scale for this exposure, capped at the 16-bit register. The cap is
+ * load-bearing: past 65535 steps (182 ms; ATIME 99 with ASTEP 655 and up) the
+ * uncapped product is a count no channel can reach, so comparing against it
+ * would never report saturation. The Calibratron's full_scale_counts() caps the
+ * same way, and its verify_firmware_math compares sat_mask against it. */
+inline uint32_t spec_full_scale(uint8_t atime, uint16_t astep) {
+    const uint32_t steps = spec_exposure_steps(atime, astep);
+    return steps > SPEC_COUNT_MAX ? SPEC_COUNT_MAX : steps;
+}
+
+// Integration time in ms for the exposure a reading REPORTS, not for a constant.
+inline float spec_tint_ms(uint8_t atime, uint16_t astep) {
+    return (static_cast<float>(atime) + 1.0f) * (static_cast<float>(astep) + 1.0f) *
+           SPEC_TICK_MS;
+}
+
+/* as7341_gain_t is an ORDINAL, not a multiplier: n means 0.5 * 2^n, so ordinal
+ * 0 is 0.5x and ordinal 10 is 512x. Dividing counts by the enum value directly
+ * would divide by ZERO at AS7341_GAIN_0_5X and be silently wrong at every other
+ * setting except ordinal 2, which happens to be the default 2x, so the mistake
+ * is invisible in every test at the default exposure. The wire carries the
+ * ordinal (compact, and the host already derives a multiplier); every divide goes
+ * through here rather than through the vendored Adafruit driver, whose own
+ * ordinal->multiplier switch is dead code. */
+inline float as7341_gain_multiplier(uint8_t gain_ordinal) {
+    if (gain_ordinal > SPEC_GAIN_ORDINAL_MAX) gain_ordinal = SPEC_GAIN_ORDINAL_MAX;
+    return 0.5f * static_cast<float>(1UL << gain_ordinal);
+}
+
+// NVS blob for the stored exposure. Byte-explicit so it does not depend on
+// struct padding: gain, ATIME, ASTEP low byte, ASTEP high byte.
+constexpr size_t SPEC_EXPOSURE_BLOB_BYTES = 4;
+
+inline void encode_spec_exposure(const SpecExposure &exposure,
+                                 uint8_t out[SPEC_EXPOSURE_BLOB_BYTES]) {
+    out[0] = exposure.gain;
+    out[1] = exposure.atime;
+    out[2] = static_cast<uint8_t>(exposure.astep & 0xFFU);
+    out[3] = static_cast<uint8_t>(exposure.astep >> 8);
+}
+
+inline SpecExposure decode_spec_exposure(const uint8_t in[SPEC_EXPOSURE_BLOB_BYTES]) {
+    SpecExposure exposure;
+    exposure.gain = in[0];
+    exposure.atime = in[1];
+    exposure.astep = static_cast<uint16_t>(in[2] | (in[3] << 8));
+    return exposure;
+}
+
+/* cmd 35 request bytes 1-7: an optional exposure for one reading.
+ *
+ *     cmd[1]     mode: 0 = configured exposure, 1 = one-shot
+ *     cmd[2]     gain ordinal
+ *     cmd[3]     ATIME
+ *     cmd[4..5]  ASTEP, little-endian
+ *     cmd[6..7]  reserved, must be 0
+ *
+ * Mode 0 ignores the rest, and it is what every shipped host already sends: the
+ * Ambyte builds {35,0,0,0,0,0,0,0} and the Calibratron zero-pads its frames. A
+ * one-shot never reaches NVS or the configured exposure, which is what lets the
+ * Calibratron compare two exposures A-B-A without writing flash.
+ *
+ * Anything else is REFUSED rather than guessed at: an unknown mode, an exposure
+ * outside the shared bounds, or non-zero reserved bytes (so a future host using
+ * them gets a visible refusal from this image, not a silent misreading). The
+ * caller then measures at the configured exposure and sets flags bit 4. */
+constexpr uint8_t SPEC_REQUEST_MODE_CONFIGURED = 0;
+constexpr uint8_t SPEC_REQUEST_MODE_ONE_SHOT = 1;
+constexpr size_t SPEC_REQUEST_BYTES = 8;   // the opcode plus the seven above
+
+enum SpecRequestKind : uint8_t {
+    SPEC_REQUEST_CONFIGURED = 0,
+    SPEC_REQUEST_ONE_SHOT = 1,
+    SPEC_REQUEST_REFUSED = 2,
+};
+
+inline SpecRequestKind decode_spec_raw_request(const uint8_t cmd[SPEC_REQUEST_BYTES],
+                                               SpecExposure *one_shot) {
+    if (cmd == nullptr || one_shot == nullptr) return SPEC_REQUEST_REFUSED;
+    if (cmd[1] == SPEC_REQUEST_MODE_CONFIGURED) return SPEC_REQUEST_CONFIGURED;
+    if (cmd[1] != SPEC_REQUEST_MODE_ONE_SHOT || cmd[6] != 0 || cmd[7] != 0) {
+        return SPEC_REQUEST_REFUSED;
+    }
+
+    SpecExposure requested;
+    requested.gain = cmd[2];
+    requested.atime = cmd[3];
+    requested.astep = static_cast<uint16_t>(cmd[4] | (cmd[5] << 8));
+    if (!valid_spec_exposure(requested)) return SPEC_REQUEST_REFUSED;
+
+    *one_shot = requested;
+    return SPEC_REQUEST_ONE_SHOT;
+}
+
+// The three-tier chain cmd 35 reports (plans/AMBIT_COMMAND35_SPECPAR.md §5).
+struct SpecTierResult {
+    float chan[SPEC_CHANNEL_COUNT];   // goal A: offset-corrected, spectrally scaled
+    float par_tier2;                  // goal B tier 2, before slope/intercept
+    float par;                        // goal B tier 3
+    uint16_t clip_mask;               // bit i = channel i clipped at its dark offset
+};
+
+/* Tier 1 normalises raw counts by the exposure the reading reports, which is
+ * what keeps every later tier independent of gain and integration time. The
+ * float operations and their order are the ones the cmd 35 handler shipped with,
+ * so moving the loop here changed no bit of its output; the host test keeps a
+ * copy of the original loop to hold that.
+ *
+ * Slots 0-3 (F1-F4) come from the low SMUX read and divide by gain_low; 4-9
+ * (F5-F8, NIR, Clear) come from the high read and divide by gain_high, whatever
+ * the SMUX setup functions are named. Neither divisor can be zero: the gain
+ * multiplier bottoms out at 0.5x and tint at one tick.
+ *
+ * PAR comes from s, never from chan[]: folding spec_sens into PAR would mean a
+ * future goal-A recalibration silently shifts PAR on every deployed device with
+ * no PAR measurement having changed. */
+inline void spec_tier_chain(const uint16_t raw[SPEC_CHANNEL_COUNT],
+                            uint8_t gain_low, uint8_t gain_high,
+                            uint8_t atime, uint16_t astep,
+                            const float spec_offset[SPEC_CHANNEL_COUNT],
+                            const float spec_sens[SPEC_CHANNEL_COUNT],
+                            const float par_weight[SPEC_CHANNEL_COUNT],
+                            float par_slope, float par_intercept,
+                            SpecTierResult *out) {
+    const float tint_ms = spec_tint_ms(atime, astep);
+    const float gain_lo = as7341_gain_multiplier(gain_low);
+    const float gain_hi = as7341_gain_multiplier(gain_high);
+
+    out->par_tier2 = 0.0f;
+    out->clip_mask = 0;
+    for (uint8_t i = 0; i < SPEC_CHANNEL_COUNT; ++i) {
+        const float gain = (i < 4) ? gain_lo : gain_hi;
+        const float x = static_cast<float>(raw[i]) / (gain * tint_ms);   // tier 1
+
+        float s = x - spec_offset[i];
+        if (s < 0.0f) {
+            // The offset clip is the only nonlinearity in the chain, so report
+            // where it bit rather than letting a floor pass for a reading.
+            s = 0.0f;
+            out->clip_mask |= static_cast<uint16_t>(1U << i);
+        }
+
+        out->chan[i] = s * spec_sens[i];          // goal A
+        out->par_tier2 += par_weight[i] * s;      // goal B tier 2
+    }
+    out->par = par_slope * out->par_tier2 + par_intercept;   // goal B tier 3
+}
+
 // Text calibration input must distinguish a real zero from atoi-style parse
 // failures. strtod lets us reject missing, non-numeric, non-finite, fractional,
 // and out-of-range values while accepting harmless surrounding whitespace.
-inline bool parse_adpd_baseline_value(const char *text, uint32_t *value) {
+inline bool parse_unsigned_value(const char *text, uint32_t max_value,
+                                 uint32_t *value) {
     if (text == nullptr || value == nullptr) return false;
 
     errno = 0;
     char *end = nullptr;
     const double parsed = strtod(text, &end);
     if (end == text || errno == ERANGE || !isfinite(parsed) || parsed < 0.0 ||
-        parsed > static_cast<double>(MAX_ADPD_BASELINE) ||
+        parsed > static_cast<double>(max_value) ||
         floor(parsed) != parsed) {
         return false;
     }
@@ -137,6 +368,10 @@ inline bool parse_adpd_baseline_value(const char *text, uint32_t *value) {
 
     *value = static_cast<uint32_t>(parsed);
     return true;
+}
+
+inline bool parse_adpd_baseline_value(const char *text, uint32_t *value) {
+    return parse_unsigned_value(text, MAX_ADPD_BASELINE, value);
 }
 
 // Strict float tokeniser for the text calibration vectors. The established

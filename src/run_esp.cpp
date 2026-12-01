@@ -311,6 +311,21 @@ int do_esp_cmd(){
          * the ambyte protocol header has no opcode 35), so `format` stays 1
          * rather than burning a value on a layout no host ever observed.
          *
+         * Request bytes 1-7 carry an optional one-shot exposure (decoded by
+         * ambit_calibration::decode_spec_raw_request, which documents them):
+         *
+         *    cmd[1]     mode: 0 = configured exposure, 1 = one-shot
+         *    cmd[2]     gain ordinal
+         *    cmd[3]     ATIME
+         *    cmd[4..5]  ASTEP, little-endian
+         *    cmd[6..7]  reserved, 0
+         *
+         * All-zero is mode 0, which is exactly what the Ambyte and the
+         * Calibratron send today, so neither changes behaviour. A one-shot
+         * never touches NVS or the configured exposure (set_spec_exp on the
+         * text console / JSON envelope). An invalid request is measured at the
+         * configured exposure with flags bit 4 set; the reply is always 80 B.
+         *
          * Layout is byte-explicit and naturally aligned (u16 on even offsets,
          * f32 on multiples of 4) so it is padding-free without
          * __attribute__((packed)) and without inheriting the ESP32-default-
@@ -333,8 +348,14 @@ int do_esp_cmd(){
          *                           bit0 = a channel hit digital full scale
          *                           bit1 = a channel clipped at its dark offset
          *                           bit2 = AS7341 analog saturation (ASAT)
-         *                           bit3 = acquisition fault (I2C read failed)
-         *                           bits 4-7 reserved, sent as 0
+         *                           bit3 = acquisition fault: an exposure
+         *                                  register write, data-ready wait
+         *                                  or channel read failed
+         *                           bit4 = requested one-shot refused; the
+         *                                  reading used the configured
+         *                                  exposure (only a host sending a
+         *                                  non-zero mode can see this)
+         *                           bits 5-7 reserved, sent as 0
          *
          *                           high byte — calibration, 1 = confirmed:
          *                           bit8 = par_weight is an ambit fleet fit
@@ -357,82 +378,42 @@ int do_esp_cmd(){
          *
          * raw[] stays on the wire so a host can recompute the whole chain and
          * *verify* the firmware rather than trust it; cmd 33 subtype 4 returns
-         * the coefficients that recomputation needs. Full scale is
-         * (atime+1)*(astep+1), so raw[] cannot overflow its u16 — the original
-         * point of the command.
+         * the coefficients that recomputation needs. raw[] cannot overflow its
+         * u16 (the original point of the command) because the channel registers
+         * are 16 bits; full scale is min(65535, (atime+1)*(astep+1)).
+         *
+         * atime, astep and the gains are the exposure THIS reading was taken
+         * at: the one-shot if accepted, else the configured one. They come from
+         * the same value that programmed the chip (spec_acquire), so the header
+         * cannot drift from what was integrated.
          *
          * The gain bytes are enum ORDINALS (n means 0.5 * 2^n), not multipliers:
          * see as7341_gain_multiplier(). NIR and Clear come from the high SMUX
          * read and so divide by gain_high, whatever the bank names suggest.
          *
          * par is NOT cmd 31's par any more. spec_coef stays with cmd 31; here
-         * tier 3's par_slope/par_intercept replace it. */
-        spec_raw_t raw;
-        (void) get_PAR_raw(&raw);  // legacy PAR belongs to cmd 31; not reported here
+         * tier 3's par_slope/par_intercept replace it. cmd 31 also keeps the
+         * default exposure whatever is configured here. */
+        ambit_calibration::SpecExposure one_shot = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+        const ambit_calibration::SpecRequestKind request =
+            ambit_calibration::decode_spec_raw_request(cmd_arr, &one_shot);
 
-        const float tint_ms = spec_tint_ms(raw.atime, raw.astep);
-        const float gain_lo = as7341_gain_multiplier(raw.gain_low);
-        const float gain_hi = as7341_gain_multiplier(raw.gain_high);
-
-        float chan[ambit_calibration::SPEC_CHANNEL_COUNT] = {0.0f};
-        float par_tier2 = 0.0f;
-        uint16_t clip_mask = 0;
-
-        for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; i++){
-            /* Slots 0-3 are F1-F4 from the low read; 4-9 are F5-F8, NIR and
-             * Clear, all from the high read. Neither divisor can be zero: the
-             * gain multiplier bottoms out at 0.5x and tint at one tick. */
-            const float gain = (i < 4) ? gain_lo : gain_hi;
-            const float x = (float) raw.raw[i] / (gain * tint_ms);   // tier 1
-
-            float s = x - ambit_spec_calibration.spec_offset[i];
-            if (s < 0.0f){
-                /* The offset clip is the only nonlinearity in the chain, so
-                 * report where it bit rather than letting a floor pass for a
-                 * reading. */
-                s = 0.0f;
-                clip_mask |= (uint16_t) (1U << i);
-            }
-
-            chan[i] = s * ambit_spec_calibration.spec_sens[i];        // goal A
-            par_tier2 += ambit_spec_calibration.par_weight[i] * s;    // goal B t2
-        }
-
-        /* PAR comes from s, never from chan[]: folding spec_sens into PAR would
-         * mean a future goal-A recalibration silently shifts PAR on every
-         * deployed device with no PAR measurement having changed. */
-        const float par = ambit_spec_calibration.par_slope * par_tier2 +
-                          ambit_spec_calibration.par_intercept;       // goal B t3
-
-        uint16_t flags = 0;
-        if (raw.sat_mask != 0) flags |= 1U << 0;
-        if (clip_mask != 0) flags |= 1U << 1;
-        if (raw.analog_saturated) flags |= 1U << 2;
-        if (raw.fault) flags |= 1U << 3;
-
-        /* Asserted only when the tier-2 vector is genuinely an ambit fit AND it
-         * is not all-zero. The second test matters because a host can write a
-         * zero vector over the setter: that collapses par to par_intercept, and
-         * a build claiming an ambit fit must not vouch for it. */
-        if (AMBIT_PAR_WEIGHT_IS_AMBIT_FIT &&
-            !ambit_calibration::par_weight_is_unset(ambit_spec_calibration.par_weight)){
-            flags |= 1U << 8;
-        }
-        if (ambit_spec_tier3_stored) flags |= 1U << 9;
+        core_spectrum_t m;
+        core_read_spectrum(&m, request, &one_shot);
 
         uint8_t payload[80] = {0};
         payload[0] = 1;
-        payload[1] = raw.atime;
-        payload[2] = raw.gain_low;
-        payload[3] = raw.gain_high;
-        memcpy(payload + 4, &raw.astep, 2);
-        memcpy(payload + 6, &flags, 2);
-        memcpy(payload + 8, &raw.sat_mask, 2);
-        memcpy(payload + 10, &clip_mask, 2);
-        memcpy(payload + 12, raw.raw, sizeof(raw.raw));
-        memcpy(payload + 32, chan, sizeof(chan));
-        memcpy(payload + 72, &par, 4);
-        memcpy(payload + 76, &par_tier2, 4);
+        payload[1] = m.raw.atime;
+        payload[2] = m.raw.gain_low;
+        payload[3] = m.raw.gain_high;
+        memcpy(payload + 4, &m.raw.astep, 2);
+        memcpy(payload + 6, &m.flags, 2);
+        memcpy(payload + 8, &m.raw.sat_mask, 2);
+        memcpy(payload + 10, &m.tier.clip_mask, 2);
+        memcpy(payload + 12, m.raw.raw, sizeof(m.raw.raw));
+        memcpy(payload + 32, m.tier.chan, sizeof(m.tier.chan));
+        memcpy(payload + 72, &m.tier.par, 4);
+        memcpy(payload + 76, &m.tier.par_tier2, 4);
 
         Serial.write(ESP_CMD_DONE);
         Serial.write(payload, sizeof(payload));
