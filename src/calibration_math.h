@@ -200,6 +200,29 @@ inline bool valid_spec_exposure(const SpecExposure &exposure) {
     return valid_spec_exposure(exposure.gain, exposure.atime, exposure.astep);
 }
 
+/* The CONFIGURED exposure (set_spec_exp, the NVS key, a mode-0 cmd 35) stops at
+ * 8x. Tier 1 divides by the nominal gain, and the lamp run of 2026-12-02
+ * (plans/HW_CONFORMANCE.md) measured how far the real steps sit from it against
+ * 2x, the gain every calibration was fitted at: 0.5x-4x within 0.3 %, 8x 2.9 %
+ * low, then lower at every step (16x 3.2 %, 32x 3.7 %, 128x 4.9 %, 512x ~10 %).
+ * From 16x up a stored setting would bias every later chan[] and PAR past the
+ * 3 % acceptance limit, with nothing in the reply to say so. Longer integration
+ * is exact to 0.1 % and gives up to 7x the default signal on its own.
+ *
+ * One-shots keep the full 0.5x-512x range: they never persist, the header tells
+ * the host which gain took the reading, and they are how a host measures those
+ * gain steps in the first place. Raise this bound only together with a per-gain
+ * correction in tier 1. */
+constexpr uint8_t SPEC_CONFIGURED_GAIN_MAX = 4;   // AS7341_GAIN_8X
+
+inline bool valid_configured_spec_exposure(uint32_t gain, uint32_t atime, uint32_t astep) {
+    return gain <= SPEC_CONFIGURED_GAIN_MAX && valid_spec_exposure(gain, atime, astep);
+}
+
+inline bool valid_configured_spec_exposure(const SpecExposure &exposure) {
+    return valid_configured_spec_exposure(exposure.gain, exposure.atime, exposure.astep);
+}
+
 /* ADC full scale for this exposure, capped at the 16-bit register. The cap is
  * load-bearing: past 65535 steps (182 ms; ATIME 99 with ASTEP 655 and up) the
  * uncapped product is a count no channel can reach, so comparing against it

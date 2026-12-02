@@ -87,7 +87,8 @@ double get_PAR(uint16_t *spec);
 /* The exposure cmd 35 and its mirrors measure at. RAM only:
  * save_spec_exposure() (nvs1) persists a value and then calls the setter, and
  * an autogain loop can call it directly without wearing flash. Returns false
- * and keeps the current value if the shared predicate rejects the new one. */
+ * and keeps the current value if valid_configured_spec_exposure() rejects the
+ * new one, which includes any gain above 8x. */
 ambit_calibration::SpecExposure spec_exposure_get();
 bool spec_exposure_set(const ambit_calibration::SpecExposure &exposure);
 

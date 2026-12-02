@@ -120,11 +120,13 @@ static void cmd_get_spec_exp(const String& args, JsonVariant root) {
   put_spec_exposure(root, spec_exposure_get());
 }
 
-// set_spec_exp,<gain>,<atime>,<astep>: persisted in NVS. The reply always carries
-// the exposure now in effect, so a refused write still tells the host what is set.
+// set_spec_exp,<gain>,<atime>,<astep>: persisted in NVS, gain 8x at most (the
+// configured bound in calibration_math.h; one-shots still reach 512x). The reply
+// always carries the exposure now in effect, so a refused write still tells the
+// host what is set.
 static void cmd_set_spec_exp(const String& args, JsonVariant root) {
   ambit_calibration::SpecExposure e = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
-  if (!arg_spec_exposure(args, &e)) {
+  if (!arg_spec_exposure(args, &e) || !ambit_calibration::valid_configured_spec_exposure(e)) {
     root["error"] = "bad_spec_exp";
     root["saved"] = false;
   } else {

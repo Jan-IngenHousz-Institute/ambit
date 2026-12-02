@@ -262,8 +262,11 @@ ambit_calibration::SpecExposure spec_exposure_get(){
     return spec_exposure_current;
 }
 
+/* Held to the configured bound (8x at most), so neither the setter, the NVS
+ * loader nor a future autogain can leave a gain the tier-1 chain is not
+ * accurate at. One-shots never come through here. */
 bool spec_exposure_set(const ambit_calibration::SpecExposure &exposure){
-    if (!ambit_calibration::valid_spec_exposure(exposure)) return false;
+    if (!ambit_calibration::valid_configured_spec_exposure(exposure)) return false;
     spec_exposure_current = exposure;
     return true;
 }

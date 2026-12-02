@@ -256,11 +256,15 @@ gain or a longer integration for resolution.
 | `get_spec_exp` | `spec_exp:<gain>,<atime>,<astep>` then `tint_ms:<ms>`; older images answer `BAD COMMAND` |
 | `get_spec_raw[,<gain>,<atime>,<astep>]` | the cmd 35 reading as labelled lines; the optional arguments are a one-shot exposure |
 
-Gain is the `as7341_gain_t` ordinal (0 = 0.5× … 10 = 512×). Bounds: ATIME
-0-255, ASTEP 0-65534, and `(atime+1)·(astep+1)` between 1000 and 360000
-(2.78 ms to 1 s per bank). The same commands exist on the JSON envelope.
-Command 35 also accepts a one-shot exposure in its request bytes; see
-[`plans/HW_CONFORMANCE.md`](plans/HW_CONFORMANCE.md) §6.
+Gain is the `as7341_gain_t` ordinal (0 = 0.5×, 1 = 1×, … 4 = 8×). `set_spec_exp`
+accepts 0.5× to 8× only: above 8× the AS7341's real gain falls 3 % to 10 % short
+of nominal, which would bias every later reading (lamp run of 2026-12-02 in
+[`plans/HW_CONFORMANCE.md`](plans/HW_CONFORMANCE.md)). For more signal, lengthen
+the integration, which is exact. Bounds: ATIME 0-255, ASTEP 0-65534, and
+`(atime+1)·(astep+1)` between 1000 and 360000 (2.78 ms to 1 s per bank). The
+same commands exist on the JSON envelope. Command 35 and `get_spec_raw` also
+accept a one-shot exposure, which may use any gain up to 512× (ordinal 10) and is
+never stored; see [`plans/HW_CONFORMANCE.md`](plans/HW_CONFORMANCE.md) §6.
 
 Binary command 31 and text/JSON `PAR` / `get_par` always measure at the
 default 2× / ATIME 99 / ASTEP 499 (139 ms), whatever is stored: their integer

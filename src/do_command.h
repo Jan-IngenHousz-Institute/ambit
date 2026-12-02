@@ -704,14 +704,16 @@ void do_command(char *choose){
       break;
 
       /* AS7341 exposure for cmd 35 and get_spec_raw: set_spec_exp,<gain>,<atime>,<astep>
-       * with gain as the as7341_gain_t ordinal (0 = 0.5x ... 10 = 512x). Persisted
-       * in NVS. Same three-outcome reply as the calibration setters above, so a
-       * host must test for "saved and verified". cmd 31 and PAR / get_par keep
-       * the default exposure whatever is set here. */
+       * with gain as the as7341_gain_t ordinal, 0 = 0.5x ... 4 = 8x here (the
+       * configured bound in calibration_math.h; one-shots still reach 512x).
+       * Persisted in NVS. Same three-outcome reply as the calibration setters
+       * above, so a host must test for "saved and verified". cmd 31 and PAR /
+       * get_par keep the default exposure whatever is set here. */
       case hash("set_spec_exp"):
       {
         ambit_calibration::SpecExposure exposure = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
-        if (!read_spec_exposure(&exposure)){
+        if (!read_spec_exposure(&exposure) ||
+            !ambit_calibration::valid_configured_spec_exposure(exposure)){
           Serial.println("Spectral exposure rejected");
           break;
         }

@@ -323,8 +323,10 @@ int do_esp_cmd(){
          * All-zero is mode 0, which is exactly what the Ambyte and the
          * Calibratron send today, so neither changes behaviour. A one-shot
          * never touches NVS or the configured exposure (set_spec_exp on the
-         * text console / JSON envelope). An invalid request is measured at the
-         * configured exposure with flags bit 4 set; the reply is always 80 B.
+         * text console / JSON envelope), and it may use any gain up to 512x,
+         * while the configured exposure stops at 8x (calibration_math.h says
+         * why). An invalid request is measured at the configured exposure with
+         * flags bit 4 set; the reply is always 80 B.
          *
          * Layout is byte-explicit and naturally aligned (u16 on even offsets,
          * f32 on multiples of 4) so it is padding-free without

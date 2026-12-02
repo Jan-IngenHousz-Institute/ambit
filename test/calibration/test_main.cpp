@@ -305,6 +305,43 @@ void test_spec_exposure_bounds() {
         "huge values are rejected before the step product can overflow");
 }
 
+void test_configured_spec_exposure_bounds() {
+  check(ambit_calibration::SPEC_CONFIGURED_GAIN_MAX == 4,
+        "the configured gain stops at ordinal 4 (8x), the last step within 3 % of 2x");
+  check(ambit_calibration::valid_configured_spec_exposure(ambit_calibration::SPEC_EXPOSURE_DEFAULT),
+        "the default exposure is a valid configured exposure");
+  for (uint32_t gain = 0; gain <= 4; ++gain) {
+    check(ambit_calibration::valid_configured_spec_exposure(gain, 99, 499),
+          "configured gain ordinal " + std::to_string(gain) + " is accepted");
+  }
+  for (uint32_t gain = 5; gain <= 11; ++gain) {
+    check(!ambit_calibration::valid_configured_spec_exposure(gain, 99, 499),
+          "configured gain ordinal " + std::to_string(gain) + " is refused");
+  }
+  check(ambit_calibration::valid_spec_exposure(10, 99, 499) &&
+            !ambit_calibration::valid_configured_spec_exposure(10, 99, 499),
+        "512x stays valid for a one-shot but not for the configured exposure");
+  check(ambit_calibration::valid_configured_spec_exposure(4, 99, 3599),
+        "8x at the longest integration is accepted");
+  check(!ambit_calibration::valid_configured_spec_exposure(4, 99, 3600) &&
+            !ambit_calibration::valid_configured_spec_exposure(4, 0, 998) &&
+            !ambit_calibration::valid_configured_spec_exposure(4, 256, 999) &&
+            !ambit_calibration::valid_configured_spec_exposure(4, 0, 65535),
+        "the configured predicate keeps every integration and register bound");
+  check(!ambit_calibration::valid_configured_spec_exposure(0xFFFFFFFFU, 99, 499),
+        "a huge gain is refused, not narrowed into range");
+
+  // What the NVS loader sees after an upgrade from a pre-release image that
+  // allowed 512x: the blob decodes, and the configured predicate refuses it.
+  uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+  const ambit_calibration::SpecExposure stored_32x = {6, 99, 499};
+  ambit_calibration::encode_spec_exposure(stored_32x, blob);
+  const ambit_calibration::SpecExposure loaded = ambit_calibration::decode_spec_exposure(blob);
+  check(same_exposure(loaded, stored_32x) &&
+            !ambit_calibration::valid_configured_spec_exposure(loaded),
+        "a stored 32x blob decodes but is refused as a configured exposure");
+}
+
 void test_spec_full_scale_and_tint() {
   check(ambit_calibration::spec_full_scale(99, 499) == 50000U,
         "default full scale is 50000");
@@ -370,6 +407,13 @@ void test_spec_raw_request() {
                 ambit_calibration::SPEC_REQUEST_ONE_SHOT &&
             same_exposure(got, expected),
         "mode 1 decodes gain, ATIME and little-endian ASTEP");
+
+  const uint8_t top_gain[8] = {35, 1, 10, 99, 0xF3, 0x01, 0, 0};
+  const SpecExposure expected_top = {10, 99, 499};
+  check(ambit_calibration::decode_spec_raw_request(top_gain, &got) ==
+                ambit_calibration::SPEC_REQUEST_ONE_SHOT &&
+            same_exposure(got, expected_top),
+        "a one-shot may use 512x, above the configured 8x bound");
 
   const uint8_t shortest[8] = {35, 1, 2, 0, 0xE7, 0x03, 0, 0};   // ASTEP 999
   check(ambit_calibration::decode_spec_raw_request(shortest, &got) ==
@@ -566,6 +610,7 @@ int main() {
   test_strict_calibration_float_parsing();
   test_wrap_safe_timeout();
   test_spec_exposure_bounds();
+  test_configured_spec_exposure_bounds();
   test_spec_full_scale_and_tint();
   test_spec_gain_multiplier();
   test_spec_exposure_blob();

@@ -173,7 +173,7 @@ esp_err_t save_par_intercept(float value){
 /* Four bytes, byte-explicit (encode_spec_exposure), so the stored layout does
  * not depend on how the compiler pads SpecExposure. */
 esp_err_t save_spec_exposure(const ambit_calibration::SpecExposure &exposure){
-    if (!ambit_calibration::valid_spec_exposure(exposure)) return ESP_ERR_INVALID_ARG;
+    if (!ambit_calibration::valid_configured_spec_exposure(exposure)) return ESP_ERR_INVALID_ARG;
     uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
     ambit_calibration::encode_spec_exposure(exposure, blob);
     const esp_err_t err = save_calibration_blob(SPEC_EXPOSURE_KEY, blob, sizeof(blob));
@@ -333,7 +333,8 @@ static void load_spec_calibration(){
      * reload (cmd 37 calls load_info_from_nvs) leaves RAM equal to NVS, then
      * adopt the stored value only if it is exactly four bytes and passes the
      * setter's predicate. spec_exposure_set() refuses an invalid one, which
-     * leaves the default in place. */
+     * leaves the default in place; that includes a gain above 8x stored by a
+     * pre-release image of this branch, which allowed up to 512x. */
     spec_exposure_set(ambit_calibration::SPEC_EXPOSURE_DEFAULT);
     if (preferences.isKey(SPEC_EXPOSURE_KEY)){
         uint8_t scratch[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};

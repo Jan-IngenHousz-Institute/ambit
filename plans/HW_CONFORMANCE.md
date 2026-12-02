@@ -150,14 +150,17 @@ sane. Minimum sequence:
         **default-exposure** cmd 35 reproduces cmd 31's word wherever that word is below
         65535 (weights 12,10,11,10,10,9,7,4,1,1 for F1..F8,NIR,Clear).
 - [ ] **Configurable exposure** (`set_spec_exp` / `get_spec_exp`, cmd 35 one-shot):
-      - `set_spec_exp,6,99,499` → `Spectral exposure saved and verified`; `get_spec_exp` →
-        `spec_exp:6,99,499`; a mode-0 cmd 35 reports gain 6 and the host recompute still
-        matches; reboot and both still say 6/99/499.
-      - Out-of-range values (`11,99,499`, `2,256,499`, `2,99,3600`, `2,0,998`, `2,0,65535`,
-        non-numeric, missing token) answer `Spectral exposure rejected` and leave the stored
-        exposure unchanged.
-      - **cmd 31 independence.** With gain 6 stored, cmd 31's words still match `raw[i] ×
-        Spec_COE_i` from a default-exposure one-shot (a gain-6 read would be ~16× larger),
+      - `set_spec_exp,4,99,499` → `Spectral exposure saved and verified`; `get_spec_exp` →
+        `spec_exp:4,99,499`; a mode-0 cmd 35 reports gain 4 and the host recompute still
+        matches; reboot and both still say 4/99/499.
+      - Out-of-range values (`5,99,499` and `10,99,499` — above the 8× configured bound —
+        `11,99,499`, `2,256,499`, `2,99,3600`, `2,0,998`, `2,0,65535`, non-numeric, missing
+        token) answer `Spectral exposure rejected`, JSON `bad_spec_exp`, and leave the stored
+        exposure unchanged. A one-shot at gain 10 is still accepted.
+      - A gain above 8× already in NVS (written by a pre-release image) is ignored at boot:
+        `get_spec_exp` and a mode-0 cmd 35 report 2/99/499.
+      - **cmd 31 independence.** With gain 4 (8×) stored, cmd 31's words still match `raw[i] ×
+        Spec_COE_i` from a default-exposure one-shot (a gain-4 read would be ~4× larger),
         and cmd 31 still takes ~280 ms. Text `PAR` / `get_par` follow cmd 31.
       - **One-shot.** cmd 35 with `cmd[1]=1, cmd[2]=4, cmd[3]=49, cmd[4..5]=499` reports
         4/49/499 with bit4 clear; `get_spec_exp` is unchanged and the next mode-0 frame is back
@@ -245,9 +248,12 @@ behaviour. A one-shot never writes NVS or changes the configured exposure. An un
 an exposure outside the bounds below, or a non-zero reserved byte is measured at the
 configured exposure with `flags` bit4 set.
 
-Bounds, shared by the setter, the NVS loader and the one-shot: gain ordinal 0-10, ATIME
-0-255, ASTEP 0-65534 (65535 is reserved), and `(atime+1) × (astep+1)` between 1000 and
-360000 — 2.78 ms to 1 s per bank, so a reading stays inside every host's 5 s reply timeout.
+Bounds: ATIME 0-255, ASTEP 0-65534 (65535 is reserved), and `(atime+1) × (astep+1)` between
+1000 and 360000 — 2.78 ms to 1 s per bank, so a reading stays inside every host's 5 s reply
+timeout. Gain ordinal 0-10 (0.5×–512×) for a one-shot, but **0-4 (0.5×–8×) for the
+configured exposure** — the setter, the NVS loader and the RAM setter all refuse more,
+because above 8× the real gain is 3–10 % below nominal (2026-12-02 lamp row in §7). A
+stored gain above 8× from a pre-release image is ignored at boot and the default used.
 cmd 31 ignores all of this and always measures at 2× / 99 / 499.
 
 Unlike the cmd 33 structs 1/2/3 — which are frozen at 140/48/248 bytes because they are
