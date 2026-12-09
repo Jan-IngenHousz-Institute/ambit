@@ -1,7 +1,7 @@
 """Host helpers for the AMBIT fluorescence frequency-response firmware (fwav / frun / fdump).
 
 Firmware: branch feat/fluo-freq-response; design and bench results in
-plans/FREQ_RESPONSE_BENCH.md. Used by notebooks/fluo_freq_response.ipynb.
+plans/FREQ_RESPONSE_BENCH.md. Used by fluo_freq_response.ipynb (same folder).
 
 The host builds a table of actinic levels (mA, one per sample) and uploads it with `fwav`.
 `frun` then plays it on a fixed EXT_SYNC grid while the AMBIT measures. THE TABLE IS THE
@@ -9,18 +9,26 @@ CARRIER: sample k is acquired with the actinic held at table[k]. The level only 
 between ADPD sequences: one AS7341 register write after the read-out, finished ≥ 100 µs
 before the next edge.
 
+A run can also play the table R times (repeats; 0 = until stopped), print each sample as it is
+acquired (OUT_STREAM: no 1999-sample limit), keep one sum per table position over all repeats
+(OUT_AVERAGE), and switch on the far-red treatment slots between samples (farred, slots 3).
+Streams and far-red have a longer shortest period: floor() / query_floor() ask the firmware.
+
 Sections
-- firmware limits   MIN_PERIOD_US, MAX_PERIOD_US, MAX_SAMPLES, actual_ma(), snap_ma()
-- serial link       open_port, wake, find_ambit, upload_table, run_table, fdump, abort
-- session           connect() -> Ambit: measure(), lights_off(), runs, fdump(), abort()
-- run container     Run: time axis, carrier, s630 / r630 / F, raw columns
-- sampling plans    sine_plan(), sweep_period()
+- firmware limits   MIN_PERIOD_US, MAX_PERIOD_US, MAX_SAMPLES, OUT_*, actual_ma(), snap_ma()
+- serial link       open_port, wake, find_ambit, upload_table, run_table, query_floor, fdump, abort
+- session           connect() -> Ambit: measure(), stream(), floor(), stream_floor(), lights_off(),
+                    runs, fdump(), abort()
+- run container     Run: time axis, carrier, s630 / r630 / F, raw columns (or per-position means)
+- sampling plans    sine_plan(), sweep_period(), stream_plan()
 - waveforms         square, sine, multisine (+ odd_log_bins), chirp
 - analysis          ls_phasors, lockin, dark, tf_multisine, tf_chirp, plot_run, print_lockin
+- live view         LiveModulationPlot (on_update of Ambit.stream: last periods + running lock-in)
 """
 import json
 import math
 import re
+import threading
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -34,8 +42,13 @@ import serial.tools.list_ports
 # ── firmware limits ────────────────────────────────────────────────────────────────────────
 BAUD = 115200
 CHUNK = 96                   # levels per fwav line (do_command.h FMOD_CHUNK_MAX)
-MAX_SAMPLES = 1999           # samples per run (PAM.h FMOD_MAX_SAMPLES = MAX_DATACLASS_SIZE - 1)
+MAX_SAMPLES = 1999           # table length, and samples per stored run (PAM.h FMOD_MAX_SAMPLES)
 MIN_PERIOD_US = 750          # PAM.cpp kFmodMinPeriodUs: sequence + read-out + one write + guard (1333 Hz)
+OUT_STORE, OUT_STREAM, OUT_AVERAGE = 0, 1, 2   # frun's output mode (PAM.h FmodOut)
+# Far-red (PAM.cpp kFmodFr*): 6 slots (ts3..ts8) x reps pulses of 200 µs at the far-red current of
+# set_currents; reps (≤ 255) is the most whose train fits the period. Reported: fr_reps,
+# fr_train_us, fr_on (lit fraction of the period).
+FR_SLOTS, FR_PULSE_US, FR_MAX_REPS = 6, 200, 255
 MAX_PERIOD_US = 60_000_000   # PAM.cpp kFmodMaxPeriodUs: 60 s per sample
 MAX_MA = 254                 # highest LED current: level 255 drives 254 mA (act_led_byte)
 MIN_SPP_SINE = 8             # sine_plan(): fewer samples per period make the light a coarse staircase
@@ -47,6 +60,25 @@ ROW_RE = re.compile(r"-?\d+(?:,-?\d+)+")
 
 class AmbitError(RuntimeError):
     pass
+
+
+_partial = {}
+
+
+def _readline(ser):
+    """One whole line, or '' if none is complete yet. pyserial's timeout covers the whole
+    readline() call, so a host that falls behind can get half a line back; the half is kept until
+    its newline arrives, instead of turning one CSV row into two broken (dropped) ones."""
+    buf = _partial.pop(id(ser), b"") + ser.readline()
+    if buf and not buf.endswith(b"\n"):
+        _partial[id(ser)] = buf
+        return ""
+    return buf.decode("ascii", errors="replace").strip()
+
+
+def flush_input(ser):
+    ser.reset_input_buffer()
+    _partial.pop(id(ser), None)
 
 
 def actual_ma(levels):
@@ -82,6 +114,12 @@ def open_port(device, timeout=0.2):
     ser.dtr = False
     ser.rts = False
     ser.open()
+    try:
+        # A stream arrives at ~10 kB/s whatever the host does; the Windows default receive buffer
+        # (4 kB) would overflow during a slow plot redraw and drop rows.
+        ser.set_buffer_size(rx_size=1 << 20)
+    except (AttributeError, serial.SerialException):
+        pass                    # not Windows, or the driver keeps its own size
     return ser
 
 
@@ -92,11 +130,11 @@ def wake(ser, tries=4, wait=1.0):
     latches the text host, so the device does not sleep while we talk.
     """
     for _ in range(tries):
-        ser.reset_input_buffer()
+        flush_input(ser)
         ser.write(b"hello\n")
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
-            m = HELLO_RE.search(ser.readline().decode("ascii", errors="replace"))
+            m = HELLO_RE.search(_readline(ser))
             if m:
                 return m
     raise AmbitError("no reply to hello")
@@ -126,7 +164,7 @@ def find_ambit(port=None):
 def _collect(ser, done, timeout):
     lines, deadline = [], time.monotonic() + timeout
     while time.monotonic() < deadline:
-        ln = ser.readline().decode("ascii", errors="replace").strip()
+        ln = _readline(ser)
         if ln:
             lines.append(ln)
             if done(ln):
@@ -155,44 +193,177 @@ def upload_table(ser, levels):
     return lv
 
 
+META = ("frun:", "frun_writes:", "frun_ext:", "frun_stream:")
+
+
+def _parse_kv(ln, head):
+    for tok in ln.split(":", 1)[1].split():
+        k, v = tok.split("=", 1)
+        if k == "crc":
+            head[k] = int(v, 16)
+        else:
+            try:
+                head[k] = int(v)
+            except ValueError:
+                head[k] = float(v)          # fr_on
+
+
 def parse_block(lines):
-    """frun / fdump reply -> (header dict, {column: int array})."""
-    head, cols, header, rows = {}, {}, None, []
+    """frun / fdump reply -> (header dict, {column: int array}).
+
+    Every output mode: `frun_stream:` (a stream's first line; head["streamed"] = True), `frun:`,
+    `frun_writes:`, `frun_ext:` (any run with a new option) go into the header; the CSV is
+    `idx,...` (stored or streamed samples) or `pos,...` (average: count and sums per position).
+    head["bad_lines"] counts lines that arrived broken (that row is missing)."""
+    head, cols, header, rows, bad = {}, {}, None, [], 0
     for ln in lines:
-        if ln.startswith(("frun:", "frun_writes:")):
-            for tok in ln.split(":", 1)[1].split():
-                k, v = tok.split("=", 1)
-                head[k] = int(v, 16) if k == "crc" else int(v)
-        elif ln.startswith("idx,"):
+        if ln.startswith(META):
+            if ln.startswith("frun_stream:"):
+                head["streamed"] = True
+            _parse_kv(ln, head)
+        elif ln.startswith(("idx,", "pos,")):
             header = ln.split(",")
-        elif header and ROW_RE.fullmatch(ln):
+        elif header and ln != "frun end":
             vals = ln.split(",")
-            if len(vals) == len(header):
+            if ROW_RE.fullmatch(ln) and len(vals) == len(header):
                 rows.append([int(v) for v in vals])
+            else:
+                bad += 1
+    head["bad_lines"] = bad
     if header and rows:
         arr = np.array(rows, dtype=np.int64)
         cols = {h: arr[:, i] for i, h in enumerate(header)}
     return head, cols
 
 
-def run_table(ser, period_us, n, slots=2, wdelay_us=0, persist=False):
-    """Play the uploaded table and read the result block back (≈ 70 bytes per sample at 115200)."""
-    timeout = n * period_us / 1e6 + n * 70 / (BAUD / 10) + 20
+def frun_command(period_us, slots=2, wdelay_us=0, persist=False, repeats=None, out=None, farred=None):
+    """The frun line. Without repeats/out/farred it is the original call (and gets the original
+    reply); an option left at None between given ones is sent empty (= its default)."""
+    args = [period_us, slots, wdelay_us, int(bool(persist))]
+    opts = [repeats, out, None if farred is None else int(bool(farred))]
+    while opts and opts[-1] is None:
+        opts.pop()
+    return "frun," + ",".join(str(a) for a in args + ["" if o is None else o for o in opts]) + "\n"
+
+
+def run_table(ser, period_us, n, slots=2, wdelay_us=0, persist=False, repeats=None, out=None,
+              farred=None, stop_after_s=None, on_row=None, should_stop=None, keep_rows=True):
+    """Play the uploaded table (n levels) and read the result back (≈ 70 bytes per sample at 115200).
+
+    repeats: plays of the table (None/1 = once; 0 = until stopped: give stop_after_s or on_row).
+    out: OUT_STORE (rows after the run, ≤ 1999 samples), OUT_STREAM (a row per sample as it is
+    acquired), OUT_AVERAGE (count and sums per table position). farred: far-red slots on (slots 3).
+    stop_after_s: stop the run after that many seconds (what was acquired is kept).
+    on_row(dict): a stream calls it with each sample as it arrives; returning True stops the run.
+    should_stop(): checked between lines (≤ 0.2 s apart); True stops the run.
+    keep_rows=False: a stream's rows go to on_row only and are not kept as text (long runs); the
+    returned cols are then empty.
+    A stream has no overall time limit, only an idle one (no line for 5 s + 3 sample periods). An
+    interrupted kernel (KeyboardInterrupt) stops the run on the device and returns what came back
+    (head["interrupted"]); a second interrupt gives up waiting for the device.
+    A stored or averaged reply that lost a row in transfer is re-read with fdump."""
+    reps = 1 if repeats is None else repeats
+    total = n * reps if reps else int(1e6 * (stop_after_s or 3600) / period_us) + 1
+    timeout = total * period_us / 1e6 + total * 70 / (BAUD / 10) + 20
+    streaming = out == OUT_STREAM
+    idle = 5 + 3 * period_us / 1e6
     wake(ser)
-    ser.reset_input_buffer()
-    ser.write(f"frun,{period_us},{slots},{wdelay_us},{int(bool(persist))}\n".encode("ascii"))
+    flush_input(ser)
+    ser.write(frun_command(period_us, slots, wdelay_us, persist, repeats, out, farred).encode("ascii"))
     t0 = time.monotonic()
-    lines = _collect(ser, lambda l: l == "frun end" or l.startswith("ERROR"), timeout)
-    if lines[-1].startswith("ERROR"):
-        raise AmbitError(lines[-1])
+    lines, header, stop, last_stop, summary, interrupted = [], None, False, None, False, False
+    deadline = t0 + (idle + 10 if streaming else timeout)
+    while time.monotonic() < deadline:
+        try:
+            now = time.monotonic()
+            stop = (stop or (stop_after_s is not None and now - t0 > stop_after_s)
+                    or bool(should_stop and should_stop()))
+            if stop and not summary and (not streaming and not lines or
+                                         streaming and (last_stop is None or now - last_stop > 0.1)):
+                ser.write(b"\n")        # the abort byte: until the reply starts (stream: every 0.1 s)
+                last_stop = now
+            ln = _readline(ser)
+            if not ln:
+                continue
+            if streaming:
+                deadline = time.monotonic() + idle
+            if ln.startswith("ERROR"):
+                raise AmbitError(ln)
+            row = header is not None and not summary and ROW_RE.fullmatch(ln)
+            if keep_rows or not row:
+                lines.append(ln)
+            if ln.startswith("frun:"):
+                summary = True
+            elif ln.startswith("idx,"):
+                header = ln.split(",")
+            elif row:
+                vals = ln.split(",")
+                if len(vals) != len(header):
+                    if not keep_rows:
+                        lines.append(ln)        # counted as a broken line by parse_block
+                elif on_row and on_row(dict(zip(header, map(int, vals)))):
+                    stop = True
+            if ln == "frun end":
+                break
+        except KeyboardInterrupt:
+            if interrupted:
+                raise
+            stop = interrupted = True
+    else:
+        raise AmbitError(f"no 'frun end' within {timeout:.0f} s ({len(lines)} lines)" if not streaming
+                         else f"stream silent for {idle:.0f} s ({len(lines)} lines kept)")
     head, cols = parse_block(lines)
+    head["interrupted"] = interrupted
+    head["host_stopped"] = stop
+    head["reread"] = 0
+    while not streaming and head["reread"] < 2 and not _complete(head, cols):
+        head2, cols2 = fdump(ser)
+        head2.update(reread=head["reread"] + 1, host_stopped=stop)
+        head, cols = head2, cols2
     head["host_s"] = time.monotonic() - t0
     return head, cols
 
 
-def fdump(ser):
-    """Print the last run's block again (if a transfer was lost)."""
+def _complete(head, cols):
+    """Every row the summary announces arrived whole (store: got, average: one per position)."""
+    if head.get("bad_lines"):
+        return False
+    first = next(iter(cols.values()), np.empty(0))
+    return len(first) == head.get("rows", head.get("got", 0))
+
+
+FLOOR_RE = re.compile(r"ERROR frun -20 floor_us=(\d+)")
+
+
+def query_floor(ser, slots=2, wdelay_us=0, repeats=1, out=OUT_STORE, farred=False):
+    """Shortest period the firmware accepts for these options with the uploaded table (it asks
+    for 750 µs and reads floor_us from the refusal; 750 if accepted, and that run then plays)."""
     wake(ser)
+    flush_input(ser)
+    ser.write(frun_command(MIN_PERIOD_US, slots, wdelay_us, False, repeats, out, farred).encode("ascii"))
+    last = _collect(ser, lambda l: l == "frun end" or l.startswith("ERROR"), 60)[-1]
+    m = FLOOR_RE.match(last)
+    if m:
+        return int(m[1])
+    if last == "frun end":
+        return MIN_PERIOD_US
+    raise AmbitError(last)
+
+
+def average_means(cols):
+    """Average reply (pos, act_mA, count, sum_<col>...) -> per-position columns: pos, act_mA,
+    count and the mean of every raw column (float)."""
+    cnt = np.maximum(cols["count"], 1).astype(float)
+    out = {c: cols[c] for c in ("pos", "act_mA", "count")}
+    out.update({c[4:]: cols[c] / cnt for c in cols if c.startswith("sum_")})
+    return out
+
+
+def fdump(ser):
+    """Print the last run's block again (if a transfer was lost). A stream's rows are not kept:
+    only its summary comes back."""
+    wake(ser)
+    flush_input(ser)
     ser.write(b"fdump\n")
     return parse_block(_collect(ser, lambda l: l == "frun end", 60))
 
@@ -210,8 +381,11 @@ def abort(ser, wait_s=5.0):
 # ── run container ──────────────────────────────────────────────────────────────────────────
 @dataclass
 class Run:
+    """One run. Stored or streamed: one row per sample (levels = the table as played, repeats
+    unrolled). Averaged: one row per table position, raw columns as means over the repeats, the
+    time axis one table long; an average reports no write instants (w_s: meta "w_s", else T/2)."""
     name: str
-    levels: np.ndarray          # the table as sent (mA)
+    levels: np.ndarray          # the levels played, one per row (mA)
     period_us: int
     head: dict
     cols: dict
@@ -227,7 +401,11 @@ class Run:
 
     @property
     def t(self):                # edge times [s] on the fixed grid
-        return (np.arange(len(self.act)) * self.period_us + self.cols["late_us"]) / 1e6
+        return (np.arange(len(self.act)) * self.period_us + self.cols.get("late_us", 0)) / 1e6
+
+    @property
+    def averaged(self):
+        return "count" in self.cols
 
     @property
     def act(self):              # carrier: actinic mA held during each sample
@@ -250,7 +428,9 @@ class Run:
 
     @property
     def w_s(self):              # median time from an edge to the next level's write [s]
-        w = self.cols["w_us"]
+        if "w_s" in self.meta:
+            return float(self.meta["w_s"])
+        w = self.cols.get("w_us", np.empty(0))
         return float(np.median(w[w >= 0])) / 1e6 if np.any(w >= 0) else self.T / 2
 
     def skip(self, k):
@@ -282,22 +462,43 @@ class Ambit:
     def close(self):
         self.ser.close()
 
-    def measure(self, name, levels, period_us, slots=2, persist=False, **meta):
-        """Upload `levels`, play them at `period_us`, return the Run (also kept in self.runs)."""
+    def measure(self, name, levels, period_us, slots=2, persist=False, repeats=None, out=None,
+                farred=None, stop_after_s=None, on_row=None, **meta):
+        """Upload `levels`, play them at `period_us`, return the Run (also kept in self.runs).
+
+        repeats / out / farred / stop_after_s / on_row: see run_table (repeats 0 needs
+        stop_after_s or on_row). farred needs slots 3 (given as 2 it is raised to 3). An average
+        returns per-position means (Run.averaged)."""
         period_us = int(period_us)
         if not MIN_PERIOD_US <= period_us <= MAX_PERIOD_US:
             raise ValueError(f"period {period_us} us outside {MIN_PERIOD_US}..{MAX_PERIOD_US} us")
+        if farred and slots != 3:
+            slots = 3
         lv = upload_table(self.ser, np.asarray(levels))
-        head, cols = run_table(self.ser, period_us, len(lv), slots=slots, persist=persist)
-        run = Run(name, lv, period_us, head, cols, meta)
-        if head["rc"] != 0 or head["got"] != len(lv):
-            print(f"WARNING {name}: rc={head['rc']} got {head['got']}/{len(lv)}")
-        if not np.array_equal(cols["act_mA"], actual_ma(lv)[:head["got"]]):
+        head, cols = run_table(self.ser, period_us, len(lv), slots=slots, persist=persist, repeats=repeats,
+                               out=out, farred=farred, stop_after_s=stop_after_s, on_row=on_row)
+        reps = 1 if repeats is None else repeats
+        expect = len(lv) * reps if reps else head["got"]
+        if out == OUT_AVERAGE:
+            cols = average_means(cols)
+            run = Run(name, lv, period_us, head, cols, meta)
+        else:
+            run = Run(name, lv[np.arange(head["got"]) % len(lv)], period_us, head, cols, meta)
+        stopped = head["rc"] == -24 and head.get("host_stopped")      # rc -24: we stopped it
+        if (head["rc"] != 0 and not stopped) or (head["got"] != expect and not stopped):
+            print(f"WARNING {name}: rc={head['rc']} got {head['got']}/{expect}")
+        if head.get("bad_lines") or (not run.averaged and len(cols.get("act_mA", ())) != head["got"]):
+            print(f"WARNING {name}: {head.get('bad_lines')} rows lost in transfer")
+        exp_ma = actual_ma(lv) if run.averaged else actual_ma(run.levels)
+        if not np.array_equal(cols["act_mA"], exp_ma):
             print(f"WARNING {name}: act_mA differs from the table")
+        ext = (f"  x{reps if reps else 'open'} {('store', 'stream', 'average')[out or 0]}"
+               + (f"  far-red x{head['fr_reps']} on {100 * head['fr_on']:.1f} %" if farred else "")
+               if "repeats" in head else "")
         print(f"{name:14s} n={head['got']:4d} @ {run.fs:7.1f} Hz ({head['got'] * run.T:6.1f} s)  "
               f"writes={head['writes']:4d} ({head['write_min_us']}-{head['write_max_us']} us)  "
               f"guard_late={head['guard_late']}  max_late={head['max_late_us']} us  "
-              f"transfer+run {head['host_s']:.1f} s")
+              f"transfer+run {head['host_s']:.1f} s{ext}")
         self.runs[name] = run
         if self.save_dir:
             self.save(run)
@@ -320,11 +521,125 @@ class Ambit:
         upload_table(self.ser, [0])
         run_table(self.ser, 1000, 1)
 
+    def floor(self, levels, slots=2, repeats=1, out=OUT_STORE, farred=False, wdelay_us=0):
+        """Shortest sample period [µs] the firmware accepts for `levels` with these options."""
+        upload_table(self.ser, np.asarray(levels))
+        return query_floor(self.ser, 3 if farred else slots, wdelay_us, repeats, out, farred)
+
+    def stream_floor(self, slots=2, farred=False):
+        """Shortest sample period [µs] of an open-ended stream: enough for any stream with these
+        options (a finite one may go a little faster: its row index has fewer digits)."""
+        return self.floor([0], slots, repeats=0, out=OUT_STREAM, farred=farred)
+
+    def stream(self, name, levels, period_us, on_update=None, every_s=1.0, duration_s=None, slots=2,
+               farred=False, **meta):
+        """Play `levels` over and over as a stream (no sample limit) and return the Run of every sample.
+
+        The rows are read in a background thread; on_update(run_so_far) is called from this thread
+        every `every_s` seconds and once at the end (live plots: LiveModulationPlot).
+        duration_s: whole tables for at least that long, then the run ends by itself (rc 0).
+        None: until the kernel is interrupted (■ / Ctrl+C), which stops the run on the device
+        (rc −24) and keeps everything acquired. farred needs slots 3 (raised if given as 2).
+        The Run is kept in self.runs (and saved if save_dir is set)."""
+        period_us = int(period_us)
+        if farred and slots != 3:
+            slots = 3
+        lv = upload_table(self.ser, np.asarray(levels))
+        n = len(lv)
+        repeats = 0 if duration_s is None else max(1, math.ceil(duration_s * 1e6 / (n * period_us)))
+        buf, stop, res = _RowBuffer(), threading.Event(), {}
+
+        def reader():
+            try:
+                res["head"], _ = run_table(self.ser, period_us, n, slots=slots, repeats=repeats,
+                                           out=OUT_STREAM, farred=bool(farred) or None, on_row=buf.add,
+                                           should_stop=stop.is_set, keep_rows=False)
+            except BaseException as e:      # re-raised in the caller's thread
+                res["error"] = e
+
+        th = threading.Thread(target=reader, name=f"ambit-stream-{name}", daemon=True)
+        th.start()
+        interrupted = False
+        try:
+            due = time.monotonic() + every_s
+            while th.is_alive():
+                time.sleep(0.05)            # interruptible, unlike a join on Windows
+                if on_update and time.monotonic() >= due:
+                    run = buf.run(name, lv, period_us, {}, meta)
+                    if run is not None:
+                        on_update(run)
+                    # a steady cadence; a redraw slower than every_s just runs back to back
+                    due = max(due + every_s, time.monotonic() + 0.05)
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            stop.set()                      # whatever happened here, the device must stop
+            th.join(timeout=30)
+        if th.is_alive():
+            raise AmbitError("the stream did not end within 30 s of the stop; try amb.abort()")
+        if "error" in res:
+            raise res["error"]
+        head = res["head"]
+        head["interrupted"] = interrupted or head.get("interrupted", False)
+        run = buf.run(name, lv, period_us, head, meta)
+        if run is None:
+            raise AmbitError(f"{name}: no sample arrived (rc={head.get('rc')})")
+        if on_update:
+            on_update(run)
+        expect = n * repeats if repeats else head["got"]
+        stopped = head["rc"] == -24 and (head["interrupted"] or head.get("host_stopped"))
+        if (head["rc"] != 0 and not stopped) or (head["got"] != expect and not stopped):
+            print(f"WARNING {name}: rc={head['rc']} got {head['got']}/{expect}")
+        if head.get("bad_lines") or len(run.act) != head["got"]:
+            print(f"WARNING {name}: {len(run.act)} rows for {head['got']} samples "
+                  f"({head.get('bad_lines')} broken lines)")
+        if not np.array_equal(run.cols["act_mA"], actual_ma(run.levels)):
+            print(f"WARNING {name}: act_mA differs from the table")
+        how = "interrupted" if head["interrupted"] else ("stopped" if stopped else "complete")
+        print(f"{name:14s} n={head['got']:6d} @ {run.fs:7.1f} Hz ({head['got'] * run.T:7.1f} s, {how})  "
+              f"writes={head['writes']} ({head['write_min_us']}-{head['write_max_us']} us)  "
+              f"guard_late={head['guard_late']}  max_late={head['max_late_us']} us  "
+              f"rows {head['sink_max_us']} us of {head['sink_us']} us budget"
+              + (f"  far-red x{head['fr_reps']} on {100 * head['fr_on']:.1f} %" if farred else ""))
+        self.runs[name] = run
+        if self.save_dir:
+            self.save(run)
+        return run
+
     def fdump(self):
         return fdump(self.ser)
 
     def abort(self, wait_s=5.0):
         return abort(self.ser, wait_s)
+
+
+class _RowBuffer:
+    """Streamed rows as a growing int64 array: filled by the reader thread (add, as on_row), read
+    by the caller's thread (run). Rows below n never change once written and a full array is
+    replaced, not resized, so a view handed out stays valid while the stream goes on."""
+
+    def __init__(self, cap=8192):
+        self.header, self._a, self.n, self._cap = None, None, 0, cap
+        self._lock = threading.Lock()
+
+    def add(self, row):
+        with self._lock:
+            if self._a is None:
+                self.header = list(row)
+                self._a = np.empty((self._cap, len(row)), dtype=np.int64)
+            elif self.n == len(self._a):
+                self._a = np.concatenate([self._a, np.empty_like(self._a)])
+            self._a[self.n] = list(row.values())
+            self.n += 1
+        return False                        # on_row: never asks to stop
+
+    def run(self, name, lv, period_us, head, meta):
+        with self._lock:
+            if not self.n:
+                return None
+            a = self._a[:self.n]
+        cols = {h: a[:, i] for i, h in enumerate(self.header)}
+        return Run(name, lv[cols["idx"] % len(lv)], period_us, head, cols, meta)
 
 
 def connect(port=None, save_dir=None):
@@ -462,6 +777,38 @@ def sweep_period(f, spp_choices=(32, 40, 25, 50, 20, 16, 64, 10, 8)):
         if abs(P / spp - round(P / spp)) < 1e-9 and MIN_PERIOD_US <= P / spp <= MAX_PERIOD_US:
             return int(round(P / spp)), spp
     raise ValueError(f"no sample period for {f} Hz")
+
+
+def stream_plan(f, floor_us, spp=None, wave="sine", max_spp=200):
+    """(samples per modulation period, sample period [µs], frequency played [Hz]) for streaming a
+    one-period table at f Hz: spp × sample period = one modulation period, sample period ≥ floor_us
+    (Ambit.stream_floor()).
+
+    spp=None: the most samples per period up to max_spp, preferring (down to 80 % of that) an
+    integer-µs sample period, which plays exactly f; otherwise f moves onto the µs grid (printed).
+    A sine needs ≥ MIN_SPP_SINE samples per period, a square ≥ 2."""
+    if f <= 0:
+        raise ValueError("need f > 0")
+    min_spp = MIN_SPP_SINE if wave == "sine" else 2
+    spp_max = int(1e6 / (f * floor_us) + 1e-9)
+    if spp is None:
+        if spp_max < min_spp:
+            raise ValueError(f"{f:g} Hz with >= {min_spp} samples per period needs <= {1e6 / (f * min_spp):.0f} us "
+                             f"per sample, but a stream needs >= {floor_us} us (fastest {wave}: "
+                             f"{1e6 / (min_spp * floor_us):.2f} Hz); use a stored or averaged run")
+        hi = min(spp_max, max_spp)
+        spp = next((k for k in range(hi, max(min_spp, math.ceil(0.8 * hi)) - 1, -1)
+                    if abs(1e6 / (f * k) - round(1e6 / (f * k))) < 1e-6), hi)
+    elif spp > spp_max:
+        raise ValueError(f"{spp} samples per period at {f:g} Hz need {1e6 / (f * spp):.0f} us per sample; "
+                         f"a stream needs >= {floor_us} us: at most {spp_max} samples per period")
+    period_us = int(round(1e6 / (f * spp)))
+    if period_us > MAX_PERIOD_US:
+        raise ValueError(f"{period_us} us per sample is above {MAX_PERIOD_US} us: fewer samples per period")
+    f_play = 1e6 / (spp * period_us)
+    if abs(f_play / f - 1) > 1e-9:
+        print(f"note: {f:g} Hz plays as {f_play:.9g} Hz ({spp} samples of {period_us} us: whole us)")
+    return spp, period_us, f_play
 
 
 # ── waveforms ──────────────────────────────────────────────────────────────────────────────
@@ -661,3 +1008,82 @@ def print_lockin(run, f, harmonics=(1, 2, 3)):
         li = lockin(run, f, y, harmonics, zoh)
         cells = "   ".join(f"h{h}: {d['gain_rel']:.4f} @ {d['phase_deg']:+7.2f}°" for h, d in li.items())
         print(f"  {label:12s} {cells}")
+
+
+# ── live view ──────────────────────────────────────────────────────────────────────────────
+class LiveModulationPlot:
+    """Auto-updating view of a modulated stream; pass it as Ambit.stream(on_update=...).
+
+    Left, the last `periods` modulation periods: the actinic LED (the modulation and the lock-in
+    reference), r630 (reference channel of the measuring LED), s630 (fluorescence signal) and
+    F = s630 / r630. For wave "sine" or "square" each trace is fitted at f over that window —
+    gain = its relative modulation / the light's relative modulation, phase in degrees (+ = leads
+    the light), as lockin() with zoh=True — written in its panel and kept as a history (right)
+    for watching a long run drift. wave=None: traces only.
+    Drawn through one IPython display handle, so the figure updates in place in the notebook."""
+
+    KEYS = ("r630", "s630", "F")
+    COLORS = {"r630": "C2", "s630": "C1", "F": "C0"}     # same colour in the trace and history panels
+
+    def __init__(self, f, spp, periods=10, wave="sine", title=""):
+        from IPython.display import display
+        self.f, self.spp, self.periods, self.wave, self.title = f, int(spp), int(periods), wave, title
+        self.hist_t, self.hist = [], {k: [] for k in self.KEYS}
+        self.last = {}
+        self.fig = plt.figure(figsize=(13, 8.5), layout="constrained")
+        gs = self.fig.add_gridspec(4, 2, width_ratios=[2.3, 1])
+        self.ax = [self.fig.add_subplot(gs[0, 0])]
+        self.ax += [self.fig.add_subplot(gs[i, 0], sharex=self.ax[0]) for i in range(1, 4)]
+        self.ax_g = self.fig.add_subplot(gs[0:2, 1])
+        self.ax_p = self.fig.add_subplot(gs[2:4, 1], sharex=self.ax_g)
+        plt.close(self.fig)             # shown through the handle only, not again at the cell's end
+        self.handle = display(self.fig, display_id=True)
+
+    def window(self, run):
+        """(the last `periods` whole modulation periods of run, index of its first sample)."""
+        k = len(run.act)
+        w = min(k // self.spp, self.periods) * self.spp or k
+        return run.skip(k - w), k - w
+
+    def __call__(self, run):
+        sub, k0 = self.window(run)
+        t = ((k0 + np.arange(len(sub.act))) * run.period_us + sub.cols["late_us"]) / 1e6
+        traces = {"r630": sub.r630, "s630": sub.s630, "F": sub.F}
+        li = {}
+        if self.wave and len(sub.act) >= self.spp:
+            for key, y in traces.items():
+                d = lockin(sub, self.f, y, (1,), zoh=True)[1]
+                li[key] = (d["gain_rel"], d["phase_deg"])
+            if not self.hist_t or t[-1] > self.hist_t[-1]:
+                self.hist_t.append(t[-1])
+                for key in self.KEYS:
+                    self.hist[key].append(li[key])
+        self.last = li
+        labels = {"r630": "r630\n(reference)", "s630": "s630\n(signal)", "F": "F = s630/r630"}
+        for a in self.ax:
+            a.clear()
+        self.ax[0].step(t, sub.act, where="post", color="k", lw=0.9)
+        self.ax[0].set_ylabel("actinic [mA]")
+        for a, (key, y) in zip(self.ax[1:], traces.items()):
+            a.plot(t, y, lw=0.8, color=self.COLORS[key])
+            a.set_ylabel(labels[key])
+            if key in li:
+                a.text(0.005, 0.96, f"gain {li[key][0]:.4f}   phase {li[key][1]:+.2f}°", transform=a.transAxes,
+                       va="top", fontsize=9, bbox=dict(fc="white", alpha=0.8, lw=0))
+        self.ax[-1].set_xlabel("time since start [s]")
+        late = np.abs(sub.cols["late_us"]).max()
+        self.ax[0].set_title(f"{self.title}   —   {len(run.act)} samples, {t[-1]:.1f} s; last "
+                             f"{len(sub.act) // self.spp} periods, |late| <= {late} us", fontsize=9)
+        self.ax_g.clear()
+        self.ax_p.clear()
+        if self.hist_t:
+            for key in self.KEYS:
+                h = np.array(self.hist[key])
+                ph = np.degrees(np.unwrap(np.radians(h[:, 1])))    # no ±180° jumps in the history
+                self.ax_g.semilogy(self.hist_t, h[:, 0], ".-", ms=3, lw=0.8, color=self.COLORS[key], label=key)
+                self.ax_p.plot(self.hist_t, ph, ".-", ms=3, lw=0.8, color=self.COLORS[key], label=key)
+            self.ax_g.legend(fontsize=8)
+        self.ax_g.set_title(f"gain at {self.f:g} Hz (last {self.periods} periods)", fontsize=9)
+        self.ax_p.set_title("phase [deg] (+ = leads the light; unwrapped)", fontsize=9)
+        self.ax_p.set_xlabel("time since start [s]")
+        self.handle.update(self.fig)

@@ -85,20 +85,58 @@ int run_arr_trigger(uint8_t length, uint8_t* arr, bool led_persist, bool allow_i
 // The table IS the carrier: sample k is acquired with the actinic at table[k], because a level
 // only changes between sequences (one AS7341 register write after the read-out, finished
 // before the next edge). Square, sine, multisine, chirp are all just tables on the host.
-// Transport-agnostic: no wire I/O here (except draining an abort byte); adapters print.
-#define FMOD_MAX_SAMPLES (MAX_DATACLASS_SIZE - 1)
+// Transport-agnostic: no wire I/O here (except draining an abort byte); adapters print, and a
+// streaming adapter does it through the fmod_sink_t it hands in.
+// REPEAT. A run plays the table `repeats` times (0 = until the host aborts). The index wraps and
+// the fixed grid carries on: sample k is planned at k·period and held at table[k mod n]; the
+// write from the last level to the first is like any other. Samples are counted in 32 bits.
+// OUTPUT. STORE keeps every sample in RAM (n·repeats ≤ FMOD_MAX_SAMPLES, printed after the run);
+// STREAM hands each sample to the sink as it is acquired (no length limit, the period must leave
+// room for the sink's line); AVERAGE keeps one 64-bit sum per table position and raw word over
+// all repeats (periodic signals too fast to stream).
+// FAR-RED. Optional treatment slots ts3..ts8 at the far-red current of set_currents (third
+// value), as arrun's far-red lines. Needs slots 3. The pulses per slot are the most that fit the
+// period; the actinic write waits for the end of the train, so it never lands inside it.
+#define FMOD_MAX_SAMPLES (MAX_DATACLASS_SIZE - 1)   // table length; also the STORE limit on n·repeats
 enum FmodResult {
     FMOD_OK       =   0,
-    FMOD_BAD_ARG  = -20,   // period / slots / write delay out of range, or a non-sequential upload
+    FMOD_BAD_ARG  = -20,   // period / slots / write delay / options out of range (period below the
+                           // floor of the chosen options), or a non-sequential upload
     FMOD_NO_TABLE = -21,   // no complete table uploaded
     FMOD_NOMEM    = -22,   // table or result buffers could not be allocated
     FMOD_AS7341   = -23,   // AS7341 not reachable: no actinic
     FMOD_ABORTED  = -24,   // the host sent a byte during the run; the samples so far are kept
 };                         // ADPD failures reuse ArrTriggerResult (-4 lost edge, -5 desync, -6 SPI)
+enum FmodOut : uint8_t {
+    FMOD_OUT_STORE   = 0,  // every sample kept in RAM, printed after the run (the original mode)
+    FMOD_OUT_STREAM  = 1,  // every sample handed to the sink as it is acquired
+    FMOD_OUT_AVERAGE = 2,  // one accumulated value per table position over all repeats
+};
+struct fmod_params_t {
+    uint32_t period_us = 0;
+    uint8_t  slots = 2;
+    uint32_t wdelay_us = 0;
+    bool     persist = false;
+    uint32_t repeats = 1;        // table repeats; 0 = until the host aborts (STREAM / AVERAGE only)
+    uint8_t  out = FMOD_OUT_STORE;
+    bool     farred = false;     // far-red treatment slots on during the run (needs slots 3)
+    uint32_t sink_us = 0;        // STREAM: longest time the sink may take per sample (its worst line)
+};
+// STREAM sink. begin() runs once after the arguments are accepted and before any light is
+// switched on (fmod_info() already holds the run's parameters, far-red repeats and floor); from
+// then on the adapter owes the host a complete reply whatever rc turns out to be. sample() runs
+// right after sample k's level write, with that write's completion in w_us. It must have finished
+// all of its I/O when it returns — the core light-sleeps next and a sleeping UART loses bytes.
+struct fmod_sink_t {
+    void (*begin)(void* ctx);
+    void (*sample)(void* ctx, uint32_t k, uint16_t act_ma, int32_t late_us, int32_t w_us,
+                   const uint32_t* raw, uint8_t values);
+    void* ctx;
+};
 struct fmod_info_t {
     int      rc = 0;
-    uint16_t n = 0;              // table length = samples requested
-    uint16_t got = 0;            // samples stored
+    uint16_t n = 0;              // table length
+    uint32_t got = 0;            // samples acquired (stored, streamed or accumulated)
     uint8_t  slots = 2;          // 2: sun,leaf,s_dark,s_lit,r_dark,r_lit   3: + s730,r730
     uint8_t  values = 6;         // raw words per sample
     uint8_t  quiet = 0;          // TrigQuietMode used (0 busy, 1 wfi, 2 light sleep)
@@ -110,22 +148,43 @@ struct fmod_info_t {
     uint32_t table_crc = 0;      // CRC-32 (zlib) of the table that was played
     uint8_t  persist = 0;        // 1: the actinic was left at the last level after a clean run
     uint16_t led_end_ma = 0;     // LED register read back at the end of the run (before switching off)
+    // Options added with repeat / stream / far-red / average. A run with repeats 1, out STORE and
+    // far-red off is the original frun and its adapter reply must not change (fmod_extended()).
+    uint32_t repeats = 1;        // as requested; 0 = until the host aborts
+    uint32_t total = 0;          // samples planned: n·repeats, 0 = open-ended
+    uint8_t  out = FMOD_OUT_STORE;
+    uint8_t  farred = 0;         // 1: far-red treatment slots ran
+    uint8_t  fr_reps = 0;        // far-red pulses per treatment slot (ts3..ts8)
+    uint32_t fr_train_us = 0;    // nominal whole sequence ts0..ts8 (bench model, no unit margin)
+    float    fr_on = 0;          // fraction of the period the far-red LED is lit: 6·reps·200 µs / period
+    uint32_t floor_us = 0;       // shortest period these options accept
+    uint32_t sink_us = 0;        // STREAM: per-sample sink budget the floor includes
+    uint32_t sink_max_us = 0;    // STREAM: longest sink call measured
+    uint32_t rows = 0;           // rows the adapter can print again: STORE got, AVERAGE n, STREAM 0
 };
+inline bool fmod_extended(const fmod_info_t& f){
+    return f.repeats != 1 || f.out != FMOD_OUT_STORE || f.farred != 0;
+}
 // Upload: offset 0 starts a new table of `total` levels (total 0 frees table and results);
 // later chunks must continue exactly where the previous one ended. Returns FmodResult.
 int fmod_table_put(uint16_t total, uint16_t offset, const uint8_t* levels, uint16_t count);
 uint16_t fmod_table_total(void);
 uint16_t fmod_table_filled(void);
 uint32_t fmod_table_crc(void);
-// Play the uploaded table: period_us per sample (750 µs .. 60 s), slots 2 or 3, writes not
-// before wdelay_us after an edge. Blocks until done. LED off at the end unless `persist`
-// (clean runs only: the leaf stays at the table's last level for the next run of a sweep).
-// Returns FmodResult.
+// Play the uploaded table: period_us per sample (750 µs .. 60 s, and at least the floor of the
+// chosen options), slots 2 or 3, writes not before wdelay_us after an edge. Blocks until done.
+// LED off at the end unless `persist` (clean runs only: the leaf stays at the table's last
+// level for the next run of a sweep). `sink` is required for STREAM. Returns FmodResult.
+int fmod_run(const fmod_params_t& p, bool allow_interrupt, const fmod_sink_t* sink = NULL);
+// The original call: one pass of the table, every sample stored.
 int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist, bool allow_interrupt);
 const fmod_info_t& fmod_info(void);
-// Sample k of the last run: actual actinic mA held during it, edge offset from its slot,
+// STORE row k of the last run: actual actinic mA held during it, edge offset from its slot,
 // completion of the write issued after it (µs after its edge, -1 none), raw words.
-bool fmod_sample(uint16_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw);
+bool fmod_sample(uint32_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw);
+// AVERAGE row `pos` of the last run: actinic mA at that table position, how many samples were
+// accumulated there (got/n, +1 for the positions an aborted repeat reached), and the per-word sums.
+bool fmod_average(uint16_t pos, uint16_t* act_ma, uint32_t* count, const uint64_t** sums);
 
 #ifdef AMBIT_DIAG_TRIGGER
 // Bench diagnostics (plan §6 Phase 0, gates V0/V1f). Console-only, branch-only:

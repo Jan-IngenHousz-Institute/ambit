@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "serial.h"
 #include "src/mlx90632/u_mlx.h"
@@ -111,51 +112,204 @@ static void console_fwav(void){
 //   t of sample k = k·period_us + late_us (µs from the first edge's slot)
 //   act_mA = actinic held during sample k (the carrier); w_us = completion of the write
 //   issued after sample k (µs after its edge, -1 = no level change)
+// A run with the original options (one repeat, stored, no far-red) prints exactly what frun
+// always printed: notebook helpers and fmod_hwtest.py parse it. Any other run adds one
+// "frun_ext:" line after "frun_writes:". A stream's rows went out during the run and are not
+// kept; an average prints one row of 64-bit sums per table position (mean = sum / count).
+static const char* const kFmodCsv6 = "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit";
+static const char* const kFmodCsv8 = "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730";
+static const char* const kFmodAvg6 = "pos,act_mA,count,sum_sun,sum_leaf,sum_s_dark,sum_s_lit,sum_r_dark,sum_r_lit";
+static const char* const kFmodAvg8 = "pos,act_mA,count,sum_sun,sum_leaf,sum_s_dark,sum_s_lit,sum_r_dark,sum_r_lit,"
+                                     "sum_s730,sum_r730";
+
+// One CSV row of a stored or streamed sample (the same bytes either way).
+static void console_fmod_row(char* line, size_t cap, uint32_t k, uint16_t ma, int32_t late, int32_t w,
+                             const uint32_t* r, uint8_t values){
+  int pos = snprintf(line, cap, "%u,%u,%d,%d", (unsigned) k, ma, (int) late, (int) w);
+  for (uint8_t v = 0; v < values && pos > 0 && pos < (int) cap; v++)
+    pos += snprintf(line + pos, cap - pos, ",%u", (unsigned) r[v]);
+}
+
+// ",<v>" in decimal: the sums of an average are 64-bit, and printf's %llu is not something
+// to rely on across newlib builds.
+static int console_append_u64(char* line, size_t cap, int pos, uint64_t v){
+  char tmp[21];
+  int i = 20;
+  tmp[20] = 0;
+  do { tmp[--i] = (char)('0' + (int)(v % 10)); v /= 10; } while (v != 0);
+  return pos + snprintf(line + pos, cap - pos, ",%s", tmp + i);
+}
+
 static void console_fmod_dump(void){
   const fmod_info_t& f = fmod_info();
   Serial.printf("frun: n=%u got=%u period_us=%u slots=%u wdelay_us=%u persist=%u quiet=%u rc=%d crc=%08x "
                 "led_end_mA=%u\n",
-                f.n, f.got, (unsigned) f.period_us, f.slots, (unsigned) f.wdelay_us, f.persist, f.quiet,
+                f.n, (unsigned) f.got, (unsigned) f.period_us, f.slots, (unsigned) f.wdelay_us, f.persist, f.quiet,
                 f.rc, (unsigned) f.table_crc, f.led_end_ma);
   Serial.printf("frun_writes: writes=%u errors=%u write_min_us=%u write_max_us=%u guard_late=%u max_late_us=%u\n",
                 (unsigned) f.writes, (unsigned) f.write_errors, (unsigned) f.write_min_us,
                 (unsigned) f.write_max_us, (unsigned) f.guard_late, (unsigned) f.max_late_us);
-  Serial.println(f.values == 8 ? "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit,s730,r730"
-                               : "idx,act_mA,late_us,w_us,sun,leaf,s_dark,s_lit,r_dark,r_lit");
-  char line[128];
-  for (uint16_t k = 0; k < f.got; k++){
-    uint16_t ma = 0;
-    int32_t late = 0, w = 0;
-    const uint32_t* r = NULL;
-    if (!fmod_sample(k, &ma, &late, &w, &r)) break;
-    int pos = snprintf(line, sizeof(line), "%u,%u,%d,%d", k, ma, (int) late, (int) w);
-    for (uint8_t v = 0; v < f.values && pos > 0 && pos < (int) sizeof(line); v++)
-      pos += snprintf(line + pos, sizeof(line) - pos, ",%u", (unsigned) r[v]);
-    Serial.println(line);
+  if (fmod_extended(f)){
+    Serial.printf("frun_ext: repeats=%u out=%u total=%u farred=%u fr_reps=%u fr_train_us=%u fr_on=%.4f "
+                  "floor_us=%u sink_us=%u sink_max_us=%u rows=%u\n",
+                  (unsigned) f.repeats, f.out, (unsigned) f.total, f.farred, f.fr_reps, (unsigned) f.fr_train_us,
+                  (double) f.fr_on, (unsigned) f.floor_us, (unsigned) f.sink_us, (unsigned) f.sink_max_us,
+                  (unsigned) f.rows);
+  }
+  if (f.out == FMOD_OUT_AVERAGE){
+    Serial.println(f.values == 8 ? kFmodAvg8 : kFmodAvg6);
+    char line[200];
+    for (uint32_t p = 0; p < f.rows; p++){
+      uint16_t ma = 0;
+      uint32_t count = 0;
+      const uint64_t* s = NULL;
+      if (!fmod_average((uint16_t) p, &ma, &count, &s)) break;
+      int pos = snprintf(line, sizeof(line), "%u,%u,%u", (unsigned) p, ma, (unsigned) count);
+      for (uint8_t v = 0; v < f.values && pos > 0 && pos < (int) sizeof(line); v++)
+        pos = console_append_u64(line, sizeof(line), pos, s[v]);
+      Serial.println(line);
+    }
+  }else if (f.out == FMOD_OUT_STORE){
+    Serial.println(f.values == 8 ? kFmodCsv8 : kFmodCsv6);
+    char line[128];
+    for (uint32_t k = 0; k < f.got; k++){
+      uint16_t ma = 0;
+      int32_t late = 0, w = 0;
+      const uint32_t* r = NULL;
+      if (!fmod_sample(k, &ma, &late, &w, &r)) break;
+      console_fmod_row(line, sizeof(line), k, ma, late, w, r, f.values);
+      Serial.println(line);
+    }
   }
   Serial.println("frun end");
   Serial.flush();
 }
 
-// frun,<period_us>[,<slots 2|3>][,<wdelay_us>][,<persist 0|1>]: play the uploaded table.
-// Refusals before any sample answer one "ERROR frun <rc>" line; an aborted or failed run
-// still dumps what it got. Abort: any byte from the host ('\n' recommended, it is ignored
-// by the console), repeated until the reply starts.
+// ── STREAM sink: the header before any light, then one row per sample as it is acquired ──
+// Each row is flushed before the engine lets the core light-sleep again (a sleeping UART
+// loses what is still in its FIFO), as arrun's plot sink does (pam_store_type1_sample).
+struct console_stream_ctx_t {
+  bool begun;     // the header went out: the reply must end with the summary block
+};
+
+static void console_stream_begin(void* ctx){
+  const fmod_info_t& f = fmod_info();
+  Serial.printf("frun_stream: n=%u repeats=%u total=%u period_us=%u slots=%u wdelay_us=%u persist=%u quiet=%u "
+                "crc=%08x farred=%u fr_reps=%u fr_train_us=%u fr_on=%.4f floor_us=%u sink_us=%u\n",
+                f.n, (unsigned) f.repeats, (unsigned) f.total, (unsigned) f.period_us, f.slots,
+                (unsigned) f.wdelay_us, f.persist, f.quiet, (unsigned) f.table_crc, f.farred, f.fr_reps,
+                (unsigned) f.fr_train_us, (double) f.fr_on, (unsigned) f.floor_us, (unsigned) f.sink_us);
+  Serial.println(f.values == 8 ? kFmodCsv8 : kFmodCsv6);
+  Serial.flush();
+  ((console_stream_ctx_t*) ctx)->begun = true;
+}
+
+static void console_stream_sample(void* ctx, uint32_t k, uint16_t act_ma, int32_t late_us, int32_t w_us,
+                                  const uint32_t* raw, uint8_t values){
+  (void) ctx;
+  char line[128];
+  console_fmod_row(line, sizeof(line), k, act_ma, late_us, w_us, raw, values);
+  Serial.println(line);
+  Serial.flush();
+}
+
+// The time one streamed row may take: its longest possible length at 115200 baud (10 bits per
+// character) plus the formatting and the call. Longest row: the last index (10 digits when the
+// run is open-ended), act_mA (≤ 3), late_us (5: a run that keeps time stays below 100 µs, and
+// one that does not shows it in late_us anyway), w_us (6: the write ends within the far-red
+// train's 0.7 s + one write, or later only with a write delay that long), every raw word at 8
+// digits (24-bit FIFO samples), the commas and CRLF. It must not depend on the period: the
+// engine adds it to the period floor, and a host that asks for the floor must get one it can
+// then run at. A stream that cannot keep its grid is refused instead of run late.
+static constexpr uint32_t kStreamBaud   = 115200;
+static constexpr uint32_t kStreamCallUs = 200;
+static uint8_t console_dec_digits(uint32_t v){
+  uint8_t d = 1;
+  while (v >= 10){ v /= 10; d++; }
+  return d;
+}
+static uint32_t console_stream_row_us(uint32_t total, uint32_t wdelay_us, uint8_t values){
+  const uint32_t w_max = wdelay_us > 999000 ? wdelay_us + 1000 : 999999;
+  const uint32_t chars = (total ? console_dec_digits(total - 1) : 10) + 1 + 3 + 1 + 5 + 1 +
+                         console_dec_digits(w_max) + (uint32_t) values * 9 + 2;
+  return (uint32_t)((uint64_t) chars * 10 * 1000000 / kStreamBaud) + kStreamCallUs;
+}
+
+// An optional trailing argument: false when absent (no token, or an empty one, so a host can
+// skip it); *ok cleared when present but not a plain unsigned decimal. The four original
+// arguments keep Serial_Input_Long (a missing one reads as 0, which is their default); the new
+// ones must tell "absent" from 0, because repeats 0 means "until aborted".
+static bool console_opt_ulong(unsigned long* v, bool* ok){
+  char tok[25] = {0};
+  Serial_Input_Chars(tok, ",", 10, sizeof(tok) - 1);
+  if (tok[0] == 0) return false;
+  char* end = NULL;
+  const unsigned long x = strtoul(tok, &end, 10);
+  if (!isdigit((unsigned char) tok[0]) || *end != 0 || x == ULONG_MAX) *ok = false;   // ULONG_MAX: overflow
+  else *v = x;
+  return true;
+}
+
+// frun,<period_us>[,<slots 2|3>][,<wdelay_us>][,<persist 0|1>][,<repeats>][,<out 0|1|2>][,<farred 0|1>]
+//   repeats  plays of the table (default 1); 0 = until the host aborts (out 1 or 2 only)
+//   out      0 store (default, ≤ 1999 samples, printed after the run), 1 stream (one row per
+//            sample as it is acquired), 2 average (one row of sums per table position)
+//   farred   1 = far-red treatment slots on, at the far-red current of set_currents; needs slots
+//            3 (slots 0 then means 3)
+// Refusals before any sample answer one "ERROR frun <rc>" line (with the shortest accepted
+// period when a new argument was given); an aborted or failed run still dumps what it got.
+// Abort: any byte from the host ('\n' recommended, it is ignored by the console), repeated
+// until the reply starts (a stored or averaged run) or the summary does (a stream): a byte that
+// lands while the core light-sleeps between samples can be lost without waking it.
 static void console_frun(void){
   const long period  = Serial_Input_Long(",", 10);
   const long slots   = Serial_Input_Long(",", 10);
   const long wdelay  = Serial_Input_Long(",", 10);
   const long persist = Serial_Input_Long(",", 10);
-  if (period <= 0 || slots < 0 || slots > 3 || wdelay < 0 || persist < 0 || persist > 1){
-    Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld\n", (int) FMOD_BAD_ARG,
-                  period, slots, wdelay, persist);
+  unsigned long repeats = 1, out = FMOD_OUT_STORE, farred = 0;
+  bool ok = true;
+  const bool has_repeats = console_opt_ulong(&repeats, &ok);
+  const bool has_out     = console_opt_ulong(&out, &ok);
+  const bool has_farred  = console_opt_ulong(&farred, &ok);
+  const bool ext = has_repeats || has_out || has_farred;
+  if (period <= 0 || slots < 0 || slots > 3 || wdelay < 0 || persist < 0 || persist > 1 ||
+      !ok || out > FMOD_OUT_AVERAGE || farred > 1 || repeats > UINT32_MAX){
+    if (ext){
+      Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld repeats=%lu out=%lu "
+                    "farred=%lu\n", (int) FMOD_BAD_ARG, period, slots, wdelay, persist, repeats, out, farred);
+    }else{
+      Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld\n", (int) FMOD_BAD_ARG,
+                    period, slots, wdelay, persist);
+    }
     Serial.flush();
     return;
   }
-  const int rc = fmod_run((uint32_t) period, (uint8_t)(slots ? slots : 2), (uint32_t) wdelay,
-                          persist == 1, true);
+  fmod_params_t p;
+  p.period_us = (uint32_t) period;
+  p.slots     = (uint8_t)(slots ? slots : (farred ? 3 : 2));
+  p.wdelay_us = (uint32_t) wdelay;
+  p.persist   = persist == 1;
+  p.repeats   = (uint32_t) repeats;
+  p.out       = (uint8_t) out;
+  p.farred    = farred == 1;
+  if (p.out == FMOD_OUT_STREAM){
+    const uint64_t total = (uint64_t) fmod_table_total() * p.repeats;
+    p.sink_us = console_stream_row_us(total > UINT32_MAX ? 0 : (uint32_t) total, p.wdelay_us,
+                                      (uint8_t)(p.slots == 3 ? 8 : 6));
+  }
+  console_stream_ctx_t ctx = { false };
+  const fmod_sink_t sink = { console_stream_begin, console_stream_sample, &ctx };
+  const int rc = fmod_run(p, true, &sink);
+  if (ctx.begun){             // a stream: header and rows are out, the summary closes it
+    console_fmod_dump();
+    return;
+  }
   if (rc != FMOD_OK && fmod_info().got == 0){
-    Serial.printf("ERROR frun %d\n", rc);
+    // floor_us only when the period was the reason (an option refusal leaves it unknown).
+    const fmod_info_t& f = fmod_info();
+    if (ext && rc == FMOD_BAD_ARG && f.floor_us > f.period_us)
+      Serial.printf("ERROR frun %d floor_us=%u\n", rc, (unsigned) f.floor_us);
+    else Serial.printf("ERROR frun %d\n", rc);
     Serial.flush();
     return;
   }
@@ -398,7 +552,7 @@ void do_command(char *choose){
       console_fwav();
       break;
 
-    case hash("frun"):      // frun,<period_us>[,<slots 2|3>][,<wdelay_us>]
+    case hash("frun"):      // frun,<period_us>[,<slots>][,<wdelay_us>][,<persist>][,<repeats>][,<out>][,<farred>]
       console_frun();
       break;
 

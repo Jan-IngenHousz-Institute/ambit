@@ -1820,8 +1820,10 @@ static void act_adpd_teardown(void){
 // FIXED GRID. Edge k is planned at t0 + k·period (not paced from the previous edge, as
 // run_arr_trigger does), so lateness never accumulates and the table's frequency is the
 // ESP crystal's; late_us records each edge's offset from its slot.
-// MEMORY. Table (1 B) + raw (6 or 8 words) + late + write time per sample: ≤ 82 KB at
-// 1999 samples, held until the next table upload so the adapter can print it again.
+// MEMORY. Table (1 B per level) and, per output mode: STORE raw (6 or 8 words) + late + write
+// time per sample, ≤ 82 KB at 1999 samples; AVERAGE one 64-bit sum per position and word,
+// ≤ 128 KB at 1999 positions with slots 3; STREAM nothing. Held until the next run or table
+// upload so the adapter can print it again.
 // Bench B1 (AmbitV003, fluorescent paper, 2026-11-17): the light follows a write within the
 // first sample after it (d >= 0 is clean), a write that completes 134-293 µs after an edge
 // corrupts that sample's slot B by up to ±80 %, and one write takes 113-148 µs. A write
@@ -1831,23 +1833,46 @@ static constexpr uint32_t kFmodMaxPeriodUs   = 60000000;   // 60 s per sample (m
 static constexpr int64_t  kFmodGuardUs       = 100;        // write done this long before the next edge
 static constexpr int64_t  kFmodWriteBudgetUs = 300;        // one write (≤ 150 µs measured) + guard + margin
 static constexpr int64_t  kFmodStartUs       = 2000;       // first edge after the warm-up
+// STREAM floor. Every period a stream can use is ≥ 3 ms, so the core light-sleeps through the
+// sequence (fmod_pick_quiet_mode) and the read-out is done kTrigQuietSleepCostUs +
+// kTrigReadBudgetUs after the edge. Then the write, then the sink's line, then the next edge.
+// The line must be out before the core sleeps again (a light-sleeping UART loses what is still
+// in its FIFO), so its whole transmission time sits inside the period. A floor that did not
+// hold would show in late_us, never as a silent slip, but the rule is to refuse rather than
+// mistime (kTrigPlotMaxHz: arrun's plot sink at 200 Hz made every edge 1.4 ms late).
+static constexpr int64_t  kFmodReadyUs       = kTrigQuietSleepCostUs + kTrigReadBudgetUs;
+// FAR-RED treatment slots ts3..ts8 (conf_slow_FR_1 -> preset_config_4): one 200 µs LED pulse
+// (LED_PULSE width register, 1 µs units) per repeat, `reps` repeats per slot, an 8-bit
+// register. The whole sequence follows trig_farred_sequence_us() (bench model + 10 % for the
+// untrimmed ADPD clocks): an edge fired into the train is swallowed (-4), so neither the next
+// edge nor the actinic write may come before it ends. Writing after the train also keeps the
+// write out of a window bench B1 never measured (a write during the far-red tail).
+static constexpr uint8_t  kFmodFrSlots       = 6;
+static constexpr uint32_t kFmodFrPulseUs     = 200;
+static constexpr uint8_t  kFmodFrMaxReps     = 255;
 
 struct fmod_state_t {
   uint8_t*  table  = NULL;     // levels, protocol mA
   uint16_t  total  = 0;        // length announced at offset 0
   uint16_t  filled = 0;        // levels received so far (uploads are sequential)
   uint32_t  crc    = 0;        // CRC-32 (zlib polynomial) of table[0..filled)
-  uint32_t* raw    = NULL;     // got x info.values
-  int32_t*  late   = NULL;     // edge − planned slot, µs
-  int32_t*  w_done = NULL;     // write completion after this sample's edge, µs; -1 = none
+  uint32_t* raw    = NULL;     // STORE: info.total x info.values
+  int32_t*  late   = NULL;     // STORE: edge − planned slot, µs
+  int32_t*  w_done = NULL;     // STORE: write completion after this sample's edge, µs; -1 = none
+  uint64_t* sums   = NULL;     // AVERAGE: table length x info.values
   fmod_info_t info;
 };
 static fmod_state_t g_fmod;
 
-static void fmod_free_results(void){
+static void fmod_free_arrays(void){
   delete[] g_fmod.raw;    g_fmod.raw = NULL;
   delete[] g_fmod.late;   g_fmod.late = NULL;
   delete[] g_fmod.w_done; g_fmod.w_done = NULL;
+  delete[] g_fmod.sums;   g_fmod.sums = NULL;
+}
+
+static void fmod_free_results(void){
+  fmod_free_arrays();
   g_fmod.info = fmod_info_t();
 }
 
@@ -1880,12 +1905,22 @@ uint16_t fmod_table_filled(void){ return g_fmod.filled; }
 uint32_t fmod_table_crc(void){ return g_fmod.crc; }
 const fmod_info_t& fmod_info(void){ return g_fmod.info; }
 
-bool fmod_sample(uint16_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw){
-  if (g_fmod.raw == NULL || k >= g_fmod.info.got) return false;
-  *act_ma  = act_actual_ma(g_fmod.table[k]);
+bool fmod_sample(uint32_t k, uint16_t* act_ma, int32_t* late_us, int32_t* w_us, const uint32_t** raw){
+  if (g_fmod.raw == NULL || g_fmod.total == 0 || k >= g_fmod.info.got) return false;
+  *act_ma  = act_actual_ma(g_fmod.table[k % g_fmod.total]);
   *late_us = g_fmod.late[k];
   *w_us    = g_fmod.w_done[k];
   *raw     = g_fmod.raw + (size_t) k * g_fmod.info.values;
+  return true;
+}
+
+bool fmod_average(uint16_t pos, uint16_t* act_ma, uint32_t* count, const uint64_t** sums){
+  const uint16_t n = g_fmod.total;
+  if (g_fmod.sums == NULL || n == 0 || pos >= n) return false;
+  const uint32_t got = g_fmod.info.got;
+  *act_ma = act_actual_ma(g_fmod.table[pos]);
+  *count  = got / n + ((pos < got % n) ? 1U : 0U);
+  *sums   = g_fmod.sums + (size_t) pos * g_fmod.info.values;
   return true;
 }
 
@@ -1897,76 +1932,156 @@ static TrigQuietMode fmod_pick_quiet_mode(int64_t period_us){
   return TRIG_QUIET_BUSY;
 }
 
-int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist, bool allow_interrupt){
+// Sleep the long part of a wait and busy-wait the rest, as run_arr_trigger paces its edges. A
+// host byte arriving in light sleep wakes the core (setup enables UART wake) but is itself lost,
+// so the wake cause IS the abort; otherwise a slow run (most of each period asleep) would only
+// notice an abort that happened to land while awake. False: the host aborted.
+static bool fmod_wait_until(int64_t t, bool allow_interrupt){
+  int64_t now_us = esp_timer_get_time(), gap_us = 0, margin_us = 0;
+  while ((gap_us = t - now_us) > kTrigSleepMinGapUs){
+    margin_us = gap_us * kTrigSleepMarginPct / 100;
+    if (margin_us < kTrigSleepMarginUs) margin_us = kTrigSleepMarginUs;
+    esp_sleep_enable_timer_wakeup((uint64_t)(gap_us - margin_us));
+    esp_light_sleep_start();
+    if (allow_interrupt && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART) return false;
+    now_us = esp_timer_get_time();
+  }
+  while (esp_timer_get_time() < t) { }
+  return true;
+}
+
+// The bench model of the whole far-red sequence without trig_farred_sequence_us()'s unit margin
+// (the model is a multiple of 10 µs and the margin exactly a tenth of it, so this is exact).
+static uint32_t fmod_fr_train_us(uint8_t reps){
+  return (uint32_t)(trig_farred_sequence_us(reps) * 10 / 11);
+}
+
+// When, after an edge, the actinic write may start, as the floor counts it: not before
+// wdelay_us; for a stream not before the read-out is surely done; with far-red not before the
+// train has ended.
+static int64_t fmod_write_start_us(const fmod_params_t& p, uint8_t fr_reps){
+  int64_t t = (int64_t) p.wdelay_us;
+  if (p.out == FMOD_OUT_STREAM && t < kFmodReadyUs) t = kFmodReadyUs;
+  if (fr_reps && t < trig_farred_sequence_us(fr_reps)) t = trig_farred_sequence_us(fr_reps);
+  return t;
+}
+
+// Shortest period these options accept: write start + one write and its guard + the sink's
+// line. Without stream and far-red this is the original check, wdelay + write budget ≤ period.
+static int64_t fmod_floor_us(const fmod_params_t& p, uint8_t fr_reps){
+  int64_t f = fmod_write_start_us(p, fr_reps) + kFmodWriteBudgetUs;
+  if (p.out == FMOD_OUT_STREAM) f += (int64_t) p.sink_us;
+  return f < (int64_t) kFmodMinPeriodUs ? (int64_t) kFmodMinPeriodUs : f;
+}
+
+// Far-red on for the stored samples only. The warm-up ran with num_ts(3), so the leaf gets no
+// far-red before the first stored sample (arrun keeps every LED driver at zero through its
+// warm-up for the same reason). Same registers as arrun's far-red lines (num_ts 9; ts3..ts8,
+// `reps` pulses each), written in standby, then re-armed with act_adpd_arm's settle.
+static bool fmod_farred_on(uint8_t reps){
+  adpd.STOP();
+  bool ok = adpd.num_ts(9) == jii::adpd6000::kOk;
+  for (uint8_t i = 3; ok && i < 9; i++) ok = adpd.repeats_only(i, 1, reps) == jii::adpd6000::kOk;
+  adpd.RUN();
+  delay(kTrigArmSettleMs);
+  return ok;
+}
+
+int fmod_run(const fmod_params_t& p, bool allow_interrupt, const fmod_sink_t* sink){
   fmod_free_results();
   fmod_info_t& info = g_fmod.info;
-  info.period_us = period_us;
-  info.slots = slots;
-  info.wdelay_us = wdelay_us;
-  info.persist = persist ? 1 : 0;
+  info.period_us = p.period_us;
+  info.slots = p.slots;
+  info.wdelay_us = p.wdelay_us;
+  info.persist = p.persist ? 1 : 0;
   info.n = g_fmod.total;
   info.table_crc = g_fmod.crc;
+  info.repeats = p.repeats;
+  info.out = p.out;
+  info.farred = p.farred ? 1 : 0;
+  info.sink_us = (p.out == FMOD_OUT_STREAM) ? p.sink_us : 0;
   if (g_fmod.table == NULL || g_fmod.total == 0 || g_fmod.filled != g_fmod.total)
     return info.rc = FMOD_NO_TABLE;
-  if ((slots != 2 && slots != 3) || period_us < kFmodMinPeriodUs || period_us > kFmodMaxPeriodUs ||
-      (int64_t) wdelay_us + kFmodWriteBudgetUs > (int64_t) period_us)
-    return info.rc = FMOD_BAD_ARG;
   const uint16_t n = g_fmod.total;
-  const uint8_t values = (slots == 3) ? 8 : 6;
-  info.values = values;
-  g_fmod.raw    = new (std::nothrow) uint32_t[(size_t) n * values];
-  g_fmod.late   = new (std::nothrow) int32_t[n];
-  g_fmod.w_done = new (std::nothrow) int32_t[n];
-  if (g_fmod.raw == NULL || g_fmod.late == NULL || g_fmod.w_done == NULL){
-    fmod_free_results();
-    info.period_us = period_us; info.slots = slots; info.wdelay_us = wdelay_us;
-    info.persist = persist ? 1 : 0; info.n = n; info.table_crc = g_fmod.crc;
-    return info.rc = FMOD_NOMEM;
+  // STORE keeps every sample, so it needs a finite run that fits the RAM limit; far-red needs
+  // the type-1 optics (num_ts 9 runs ts2 too); a stream needs somewhere to stream to.
+  if ((p.slots != 2 && p.slots != 3) || p.out > FMOD_OUT_AVERAGE || (p.farred && p.slots != 3) ||
+      (p.out == FMOD_OUT_STREAM && (sink == NULL || sink->sample == NULL)) ||
+      (p.out == FMOD_OUT_STORE && (p.repeats == 0 || (uint64_t) n * p.repeats > FMOD_MAX_SAMPLES)) ||
+      (uint64_t) n * p.repeats > UINT32_MAX)
+    return info.rc = FMOD_BAD_ARG;
+  info.total = (uint32_t) n * p.repeats;
+  // The period: its range, then the floor of the chosen options (for the original options the
+  // original check, wdelay + write budget ≤ period). Far-red then takes the most pulses per
+  // slot that still fit. Every refusal is -20, so this order changes no result code.
+  info.floor_us = (uint32_t) fmod_floor_us(p, p.farred ? 1 : 0);
+  if (p.period_us < kFmodMinPeriodUs || p.period_us > kFmodMaxPeriodUs ||
+      (int64_t) p.wdelay_us + kFmodWriteBudgetUs > (int64_t) p.period_us ||
+      (int64_t) p.period_us < (int64_t) info.floor_us)
+    return info.rc = FMOD_BAD_ARG;
+  uint8_t fr_reps = 0;
+  if (p.farred){
+    fr_reps = 1;
+    while (fr_reps < kFmodFrMaxReps && fmod_floor_us(p, (uint8_t)(fr_reps + 1)) <= (int64_t) p.period_us)
+      fr_reps++;
+    info.fr_reps = fr_reps;
+    info.fr_train_us = fmod_fr_train_us(fr_reps);
+    info.fr_on = (float)(kFmodFrSlots * (uint32_t) fr_reps * kFmodFrPulseUs) / (float) p.period_us;
   }
+  const uint8_t values = (p.slots == 3) ? 8 : 6;
+  info.values = values;
+  if (p.out == FMOD_OUT_STORE){
+    g_fmod.raw    = new (std::nothrow) uint32_t[(size_t) info.total * values];
+    g_fmod.late   = new (std::nothrow) int32_t[info.total];
+    g_fmod.w_done = new (std::nothrow) int32_t[info.total];
+    if (g_fmod.raw == NULL || g_fmod.late == NULL || g_fmod.w_done == NULL){
+      fmod_free_arrays();
+      return info.rc = FMOD_NOMEM;
+    }
+  }else if (p.out == FMOD_OUT_AVERAGE){
+    g_fmod.sums = new (std::nothrow) uint64_t[(size_t) n * values]();
+    if (g_fmod.sums == NULL) return info.rc = FMOD_NOMEM;
+  }
+  info.quiet = (uint8_t) fmod_pick_quiet_mode((int64_t) p.period_us);
+  // From here on a stream's host has seen its header and is owed a complete reply.
+  if (p.out == FMOD_OUT_STREAM && sink->begin) sink->begin(sink->ctx);
   if (!act_fast_begin(g_fmod.table[0])) return info.rc = FMOD_AS7341;
 
   const uint8_t* table = g_fmod.table;
   int rc = FMOD_OK;
   act_set(table[0], NULL);
-  if (!act_adpd_arm(slots, values)){
+  if (!act_adpd_arm(p.slots, values)){
     rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
+  }else if (fr_reps && !fmod_farred_on(fr_reps)){
+    rc = ARR_TRIG_IO_ERROR;
   }else{
-    g_trig_quiet_mode = fmod_pick_quiet_mode((int64_t) period_us);
-    info.quiet = (uint8_t) g_trig_quiet_mode;
+    g_trig_quiet_mode = (TrigQuietMode) info.quiet;
     const uint16_t bytes = (uint16_t) values * 3;
+    const uint32_t total = info.total;                        // 0: until the host aborts
+    const int64_t period = (int64_t) p.period_us;
+    const int64_t fr_seq = fr_reps ? trig_farred_sequence_us(fr_reps) : 0;
+    const int64_t write_after = ((int64_t) p.wdelay_us > fr_seq) ? (int64_t) p.wdelay_us : fr_seq;
     uint32_t ret[8];
-    int64_t t_trig = 0, now_us = 0, gap_us = 0, margin_us = 0;
-    uint16_t fifo_c = 0;
+    int64_t t_trig = 0, t_prev = 0;
+    uint16_t fifo_c = 0, pos = 0;
     const int64_t t0 = esp_timer_get_time() + kFmodStartUs;
-    bool host_abort = false;
-    for (uint16_t k = 0; k < n; k++){
-      const int64_t planned = t0 + (int64_t) k * (int64_t) period_us;
-      // ── pace to the slot like run_arr_trigger: light-sleep the long part, busy-wait the rest ──
-      // A host byte arriving in light sleep wakes the core (setup enables UART wake) but is
-      // itself lost, so the wake cause IS the abort; otherwise a slow run (most of each
-      // period asleep) would only notice an abort that happened to land while awake.
-      now_us = esp_timer_get_time();
-      while ((gap_us = planned - now_us) > kTrigSleepMinGapUs){
-        margin_us = gap_us * kTrigSleepMarginPct / 100;
-        if (margin_us < kTrigSleepMarginUs) margin_us = kTrigSleepMarginUs;
-        esp_sleep_enable_timer_wakeup((uint64_t)(gap_us - margin_us));
-        esp_light_sleep_start();
-        if (allow_interrupt && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART){
-          host_abort = true;
-          break;
-        }
-        now_us = esp_timer_get_time();
-      }
-      if (host_abort){
+    for (uint32_t k = 0; total == 0 ? k < UINT32_MAX : k < total; k++){
+      // ── pace to the slot like run_arr_trigger: light-sleep the long part, busy-wait the rest.
+      // The grid is fixed (k·period from t0) and carries on across a wrap. With far-red the edge
+      // never goes into the previous sample's train: if it would, it fires late (late_us shows it).
+      const int64_t planned = t0 + (int64_t) k * period;
+      int64_t target = planned;
+      if (fr_seq && k > 0 && t_prev + fr_seq > target) target = t_prev + fr_seq;
+      if (!fmod_wait_until(target, allow_interrupt)){
         rc = FMOD_ABORTED;
         break;
       }
-      while (esp_timer_get_time() < planned) { }
 
       if (!trig_fire_and_wait((uint8_t) bytes, &t_trig, &fifo_c)){
         rc = (g_trig_poll_rc == jii::adpd6000::kOk) ? ARR_TRIG_LOST_TRIGGER : ARR_TRIG_IO_ERROR;
         break;
       }
+      t_prev = t_trig;
       const int64_t late = t_trig - planned;
       if (late > (int64_t) info.max_late_us) info.max_late_us = (uint32_t) late;
       if (fifo_c != bytes){                  // one re-read, as run_arr_trigger does
@@ -1980,25 +2095,46 @@ int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist
         rc = ARR_TRIG_IO_ERROR;
         break;
       }
-      memcpy(g_fmod.raw + (size_t) k * values, ret, sizeof(uint32_t) * values);
-      g_fmod.late[k] = (int32_t) late;
-      g_fmod.w_done[k] = -1;
 
-      // ── the next level: one write after the read-out, done before the guard ──
-      if (k + 1U < n && act_led_byte(table[k + 1]) != act_led_byte(table[k])){
-        const int64_t t_w = t_trig + (int64_t) wdelay_us;
-        while (esp_timer_get_time() < t_w) { }
-        int64_t t_done = 0;
-        act_set(table[k + 1], &t_done);
-        g_fmod.w_done[k] = (int32_t)(t_done - t_trig);
-        if (t_done > planned + (int64_t) period_us - kFmodGuardUs) info.guard_late++;
+      // ── the next level: one write after the read-out (and after a far-red train), done before
+      // the guard. table[next] wraps to table[0] after the last position: an ordinary write.
+      const uint16_t next = (uint16_t)((pos + 1U == n) ? 0U : pos + 1U);
+      int32_t w_us = -1;
+      bool aborted = false;
+      if ((total == 0 || k + 1U < total) && act_led_byte(table[next]) != act_led_byte(table[pos])){
+        const int64_t t_w = t_trig + write_after;
+        if (fr_seq) aborted = !fmod_wait_until(t_w, allow_interrupt);   // a train can last 0.7 s
+        else while (esp_timer_get_time() < t_w) { }
+        if (!aborted){
+          int64_t t_done = 0;
+          act_set(table[next], &t_done);
+          w_us = (int32_t)(t_done - t_trig);
+          if (t_done > planned + period - kFmodGuardUs) info.guard_late++;
+        }
+      }
+
+      // ── keep the sample: in RAM, summed into its table position, or out through the sink ──
+      if (p.out == FMOD_OUT_STORE){
+        memcpy(g_fmod.raw + (size_t) k * values, ret, sizeof(uint32_t) * values);
+        g_fmod.late[k] = (int32_t) late;
+        g_fmod.w_done[k] = w_us;
+      }else if (p.out == FMOD_OUT_AVERAGE){
+        uint64_t* s = g_fmod.sums + (size_t) pos * values;
+        for (uint8_t v = 0; v < values; v++) s[v] += ret[v];
       }
       info.got++;
+      if (p.out == FMOD_OUT_STREAM){
+        const int64_t t_s = esp_timer_get_time();
+        sink->sample(sink->ctx, k, act_actual_ma(table[pos]), (int32_t) late, w_us, ret, values);
+        const uint32_t took = (uint32_t)(esp_timer_get_time() - t_s);
+        if (took > info.sink_max_us) info.sink_max_us = took;
+      }
       // Any byte from the host while awake aborts too. What was acquired stays.
-      if (allow_interrupt && Serial.available() > 0){
+      if (aborted || (allow_interrupt && Serial.available() > 0)){
         rc = FMOD_ABORTED;
         break;
       }
+      pos = next;
     }
     if (rc == FMOD_ABORTED){
       // Swallow the abort burst so its bytes are not parsed as a command after the reply
@@ -2012,13 +2148,23 @@ int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist
   uint8_t led_reg = 0;
   if (act_reg_read(kActRegLed, &led_reg))
     info.led_end_ma = (led_reg & kActLedAct) ? (uint16_t)(4 + 2 * (led_reg & 0x7F)) : 0;
-  act_fast_end(persist && rc == FMOD_OK);    // an aborted or failed run always goes dark
-  act_adpd_teardown();
+  act_fast_end(p.persist && rc == FMOD_OK);    // an aborted or failed run always goes dark
+  act_adpd_teardown();                         // STOP ends a far-red train still running
   info.writes = g_act.writes;
   info.write_errors = g_act.errors;
   info.write_min_us = g_act.write_min_us;
   info.write_max_us = g_act.write_max_us;
+  info.rows = (p.out == FMOD_OUT_STORE) ? info.got : (p.out == FMOD_OUT_AVERAGE) ? n : 0;
   return info.rc = rc;
+}
+
+int fmod_run(uint32_t period_us, uint8_t slots, uint32_t wdelay_us, bool persist, bool allow_interrupt){
+  fmod_params_t p;
+  p.period_us = period_us;
+  p.slots = slots;
+  p.wdelay_us = wdelay_us;
+  p.persist = persist;
+  return fmod_run(p, allow_interrupt, NULL);
 }
 
 

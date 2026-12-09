@@ -19,6 +19,28 @@ class AmbitError(RuntimeError):
     pass
 
 
+# Transfer bookkeeping, for a test report: lines that arrived broken, and stored/averaged replies
+# re-read with fdump because a row was missing or broken.
+stats = {"bad_lines": 0, "rereads": 0}
+_partial = {}
+
+
+def _readline(ser):
+    """One whole line from the port, or '' if none is complete yet. pyserial's timeout covers the
+    whole readline() call, so a host that falls behind can get half a line back; the half is kept
+    until its newline arrives, instead of turning one CSV row into two broken ones."""
+    buf = _partial.pop(id(ser), b"") + ser.readline()
+    if buf and not buf.endswith(b"\n"):
+        _partial[id(ser)] = buf
+        return ""
+    return buf.decode("ascii", errors="replace").strip()
+
+
+def flush_input(ser):
+    ser.reset_input_buffer()
+    _partial.pop(id(ser), None)
+
+
 def open_port(device, timeout=0.2):
     ser = serial.Serial()
     ser.port = device
@@ -34,11 +56,11 @@ def wake(ser, tries=4, wait=1.0):
     """`hello` until it answers: the first bytes after an idle period can be eaten by the
     light-sleep wake, and a reply also latches the TEXT host (no sleep for 2 min)."""
     for _ in range(tries):
-        ser.reset_input_buffer()
+        flush_input(ser)
         ser.write(b"hello\n")
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
-            m = HELLO_RE.search(ser.readline().decode("ascii", errors="replace"))
+            m = HELLO_RE.search(_readline(ser))
             if m:
                 return m
     raise AmbitError("no reply to hello")
@@ -47,7 +69,7 @@ def wake(ser, tries=4, wait=1.0):
 def _collect(ser, done, timeout):
     lines, deadline = [], time.monotonic() + timeout
     while time.monotonic() < deadline:
-        ln = ser.readline().decode("ascii", errors="replace").strip()
+        ln = _readline(ser)
         if not ln:
             continue
         lines.append(ln)
@@ -80,59 +102,155 @@ def upload_table(ser, levels):
     return lv
 
 
+OUT_STORE, OUT_STREAM, OUT_AVERAGE = 0, 1, 2      # frun's 6th argument (PAM.h FmodOut)
+META = ("frun:", "frun_writes:", "frun_ext:", "frun_stream:")
+
+
+def _parse_kv(ln, head):
+    for tok in ln.split(":", 1)[1].split():
+        k, v = tok.split("=", 1)
+        if k == "crc":
+            head[k] = int(v, 16)
+        else:
+            try:
+                head[k] = int(v)
+            except ValueError:
+                head[k] = float(v)          # fr_on
+
+
 def _parse_block(lines):
-    head, cols, header, rows = {}, {}, None, []
+    """frun / fdump reply -> (header dict, {column: int array}).
+
+    One parser for every output mode: `frun_stream:` (a stream's first line), `frun:`,
+    `frun_writes:` and `frun_ext:` all go into the header dict (the summary's values win);
+    the CSV header is `idx,...` (stored or streamed rows) or `pos,...` (average: sums).
+    head["streamed"] is True for a stream; head["bad_lines"] counts lines after the CSV header
+    that are not a row of the header's width (a transfer error: that row is missing)."""
+    head, cols, header, rows, bad = {}, {}, None, [], 0
     for ln in lines:
-        if ln.startswith("frun:") or ln.startswith("frun_writes:"):
-            for tok in ln.split(":", 1)[1].split():
-                k, v = tok.split("=", 1)
-                head[k] = int(v, 16) if k == "crc" else int(v)
-        elif ln.startswith("idx,"):
+        if ln.startswith(META):
+            if ln.startswith("frun_stream:"):
+                head["streamed"] = True
+            _parse_kv(ln, head)
+        elif ln.startswith(("idx,", "pos,")):
             header = ln.split(",")
-        elif header and ROW_RE.fullmatch(ln):
+        elif header and ln != "frun end":
             vals = ln.split(",")
-            if len(vals) == len(header):
+            if ROW_RE.fullmatch(ln) and len(vals) == len(header):
                 rows.append([int(v) for v in vals])
+            else:
+                bad += 1
+    head["bad_lines"] = bad
+    stats["bad_lines"] += bad
     if header and rows:
         arr = np.array(rows, dtype=np.int64)
         cols = {h: arr[:, i] for i, h in enumerate(header)}
     return head, cols
 
 
+def frun_command(period_us, slots=2, wdelay_us=0, persist=False, repeats=None, out=None, farred=None):
+    """The frun line. Without repeats/out/farred it is the original 4-argument call (and gets
+    the original reply); an option left at None is sent as an empty token = its default."""
+    args = [period_us, slots, wdelay_us, int(bool(persist))]
+    opts = [repeats, out, None if farred is None else int(bool(farred))]
+    while opts and opts[-1] is None:
+        opts.pop()
+    args += ["" if o is None else o for o in opts]
+    return "frun," + ",".join(str(a) for a in args) + "\n"
+
+
 def run_table(ser, period_us, slots=2, wdelay_us=0, persist=False, n=None, abort_after_s=None,
-              extra_timeout_s=20):
+              extra_timeout_s=20, repeats=None, out=None, farred=None, raw_lines=None):
     """Play the uploaded table; returns (header dict, column dict). abort_after_s sends the
-    abort ('\\n', repeated) after that many seconds."""
+    abort ('\\n') after that many seconds: repeated until the reply starts for a stored or
+    averaged run, every 0.1 s until the summary arrives for a stream (whose rows are already
+    flowing; a byte that lands while the core light-sleeps between rows can be lost). n = table length; with repeats the run is n·repeats samples (repeats 0: open-ended,
+    give abort_after_s). raw_lines (a list) receives every line as received."""
     n = n or MAX_SAMPLES
-    timeout = n * period_us / 1e6 + n * 70 / (BAUD / 10) + extra_timeout_s
+    reps = 1 if repeats is None else repeats
+    total = n * reps if reps else int(1e6 * (abort_after_s or 0) / period_us) + 1
+    timeout = total * period_us / 1e6 + total * 70 / (BAUD / 10) + extra_timeout_s
+    streaming = out == OUT_STREAM
     wake(ser)
-    ser.reset_input_buffer()
-    ser.write(f"frun,{period_us},{slots},{wdelay_us},{int(bool(persist))}\n".encode("ascii"))
+    flush_input(ser)
+    ser.write(frun_command(period_us, slots, wdelay_us, persist, repeats, out, farred).encode("ascii"))
     t_start = time.monotonic()
-    lines, deadline, aborted = [], t_start + timeout, False
+    lines, deadline, aborted, last_abort, summary = [], t_start + timeout, False, None, False
     while time.monotonic() < deadline:
-        if abort_after_s is not None and not lines and time.monotonic() - t_start > abort_after_s:
-            ser.write(b"\n")
-            aborted = True
-        ln = ser.readline().decode("ascii", errors="replace").strip()
+        now = time.monotonic()
+        if abort_after_s is not None and now - t_start > abort_after_s:
+            if streaming:
+                if not summary and (last_abort is None or now - last_abort > 0.1):
+                    ser.write(b"\n")
+                    aborted, last_abort = True, now
+            elif not lines:
+                ser.write(b"\n")
+                aborted = True
+        ln = _readline(ser)
         if not ln:
             continue
         lines.append(ln)
+        if ln.startswith("frun:"):
+            summary = True
         if ln == "frun end":
             break
         if ln.startswith("ERROR"):
             raise AmbitError(ln)
     else:
         raise AmbitError(f"no 'frun end' within {timeout:.0f} s ({len(lines)} lines)")
+    if raw_lines is not None:
+        raw_lines.extend(lines)
     head, cols = _parse_block(lines)
     head["host_s"] = time.monotonic() - t_start
     head["host_aborted"] = aborted
+    # A stored or averaged reply with a row missing or broken in transfer is re-read (the run's
+    # data stays on the device until the next frun). A streamed row cannot be: bad_lines shows it.
+    head["reread"] = 0
+    while not streaming and head["reread"] < 2 and not _complete(head, cols):
+        head2, cols2 = fdump(ser)
+        stats["rereads"] += 1
+        head2.update(host_s=head["host_s"], host_aborted=aborted, reread=head["reread"] + 1)
+        head, cols = head2, cols2
     return head, cols
+
+
+def _complete(head, cols):
+    """Every row the summary announces arrived whole (store: got, average: one per position)."""
+    if head.get("bad_lines"):
+        return False
+    rows = head.get("rows", head.get("got", 0))
+    first = next(iter(cols.values()), np.empty(0))
+    return len(first) == rows
+
+
+FLOOR_RE = re.compile(r"ERROR frun -20 floor_us=(\d+)")
+
+
+def query_floor(ser, slots=2, wdelay_us=0, repeats=1, out=OUT_STORE, farred=False):
+    """Shortest period the firmware accepts for these options with the uploaded table: asks for
+    the minimum period (750 µs) and reads floor_us from the refusal. Returns 750 if accepted
+    (the run then plays: use it only with a table that may be played at 750 µs)."""
+    wake(ser)
+    flush_input(ser)
+    ser.write(frun_command(750, slots, wdelay_us, False, repeats, out, farred).encode("ascii"))
+    lines = _collect(ser, lambda l: l == "frun end" or l.startswith("ERROR"), 60)
+    m = FLOOR_RE.match(lines[-1])
+    if m:
+        return int(m[1])
+    if lines[-1] == "frun end":
+        return 750
+    raise AmbitError(lines[-1])
+
+
+def average_means(cols):
+    """Average reply (pos, act_mA, count, sum_<col>...) -> {col: per-position mean}."""
+    cnt = cols["count"].astype(float)
+    return {c[4:]: cols[c] / cnt for c in cols if c.startswith("sum_")}
 
 
 def fdump(ser):
     wake(ser)
-    ser.reset_input_buffer()
+    flush_input(ser)
     ser.write(b"fdump\n")
     lines = _collect(ser, lambda l: l == "frun end", 60)
     return _parse_block(lines)
