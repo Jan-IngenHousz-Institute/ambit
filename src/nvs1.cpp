@@ -329,26 +329,30 @@ static void load_spec_calibration(){
         }
     }
 
-    /* Exposure for cmd 35 and its mirrors. Reset to the default first so a
-     * reload (cmd 37 calls load_info_from_nvs) leaves RAM equal to NVS, then
-     * adopt the stored value only if it is exactly four bytes and passes the
-     * setter's predicate. spec_exposure_set() refuses an invalid one, which
-     * leaves the default in place; that includes a gain above 8x stored by a
-     * pre-release image of this branch, which allowed up to 512x. */
-    spec_exposure_set(ambit_calibration::SPEC_EXPOSURE_DEFAULT);
-    if (preferences.isKey(SPEC_EXPOSURE_KEY)){
-        uint8_t scratch[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
-        if (preferences.getBytes(SPEC_EXPOSURE_KEY, scratch, sizeof(scratch)) == sizeof(scratch)){
-            spec_exposure_set(ambit_calibration::decode_spec_exposure(scratch));
-        }
-    }
-
     preferences.end();
 }
 
+static void load_spec_exposure(){
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("config", NVS_READONLY, &handle);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return;
 
+    if (err == ESP_OK){
+        uint8_t scratch[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+        size_t size = sizeof(scratch);
+        err = nvs_get_blob(handle, SPEC_EXPOSURE_KEY, scratch, &size);
+        nvs_close(handle);
 
+        if (err == ESP_OK && size == sizeof(scratch) &&
+            spec_exposure_set(ambit_calibration::decode_spec_exposure(scratch))) return;
 
+        // A live reload can lose access to NVS temporarily. Fall back only if
+        // we know the key is missing or unusable, and keep the active value on I/O errors.
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND &&
+            err != ESP_ERR_NVS_TYPE_MISMATCH && err != ESP_ERR_NVS_INVALID_LENGTH) return;
+    }
+    spec_exposure_set(ambit_calibration::SPEC_EXPOSURE_DEFAULT);
+}
 
 void load_info_from_nvs(bool print){
     load_metadata();
@@ -357,6 +361,7 @@ void load_info_from_nvs(bool print){
     }
     load_calibration_info();
     load_spec_calibration();
+    load_spec_exposure();
     if (print){
         // print all ambit_calibration_local
         Serial.printf("Calibration: Name:%s\tActinic:%f\tSpec:%f\tEmit:%f\tSun:%f\tTemp_offset:%f\tTemp_slope:%f\n", ambit_calibration_local.ambit_name, ambit_calibration_local.actinic_coef, ambit_calibration_local.spec_coef, ambit_calibration_local.mlx_emissivity, ambit_calibration_local.sun_coef, ambit_calibration_local.temp_offset, ambit_calibration_local.temp_slope);

@@ -13,7 +13,10 @@
 // Remove BLE related now, may add later  HJC 2022
 
 #include <Arduino.h>
+#include <math.h>
 #include <string.h>
+
+#include "serial.h"
 
 int Serial_Peek()
 {
@@ -25,9 +28,11 @@ int Serial_Peek()
 }
 
 
-char *Serial_Input_Chars(char *string, const char *terminators, long unsigned int timeout, unsigned int max_length)  {       // terminating characters must be single characters or a list of single characters (so "+" will terminal on +, while "+-" will terminal on either + or -).
+char *Serial_Input_Chars(char *string, const char *terminators, long unsigned int timeout,
+                         unsigned int max_length, int *delimiter) {
   unsigned long start = millis();
   unsigned count = 0;
+  if (delimiter) *delimiter = -1;
 
   // loop forever or until a condition is met
   for (;;) {
@@ -48,7 +53,7 @@ char *Serial_Input_Chars(char *string, const char *terminators, long unsigned in
     char b = Serial.read();
 
     if (strchr(terminators, b))  {
-      //test_char = b;
+      if (delimiter) *delimiter = c;
       break;
 
     }                      // terminator char seen - throw it away //AND END THE LOOP!

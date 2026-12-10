@@ -325,8 +325,7 @@ struct SpecTierResult {
     uint16_t clip_mask;               // bit i = channel i clipped at its dark offset
 };
 
-/* Tier 1 normalises raw counts by the exposure the reading reports, which is
- * what keeps every later tier independent of gain and integration time. The
+/* Tier 1 divides raw counts by nominal gain and integration time. The
  * float operations and their order are the ones the cmd 35 handler shipped with,
  * so moving the loop here changed no bit of its output; the host test keeps a
  * copy of the original loop to hold that.

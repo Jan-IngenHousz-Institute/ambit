@@ -12,6 +12,12 @@ c++ -std=c++11 -Wall -Wextra -Werror \
   test/adpd6000/test_main.cpp src/src/adpd/jii_adpd6000.cpp \
   -o /tmp/ambit-host-tests/adpd6000
 /tmp/ambit-host-tests/adpd6000
+c++ -std=c++11 -Wall -Wextra -Werror -DBITS_PER_LONG=64 \
+  -ffunction-sections -fdata-sections -Wl,--gc-sections \
+  -Itests/as7341_shim -Isrc tests/as7341_host.cpp tests/spec_exposure_nvs_host.cpp \
+  src/core_spectrum.cpp src/src/as7341/spec_meas.cpp src/src/as7341/Adafruit_AS7341.cpp src/nvs1.cpp \
+  -o /tmp/ambit-host-tests/as7341
+/tmp/ambit-host-tests/as7341
 python3 -m unittest discover -s test/release_process -p 'test_*.py' -v
 ```
 
@@ -22,8 +28,9 @@ compiles ArduinoJson in its Arduino flavour against the small shim in
 
 ```sh
 c++ -std=c++11 -Wall -Wextra -Werror -DARDUINO=100 -DARDUINOJSON_ENABLE_PROGMEM=0 \
-  -Itests/host_shim -I.pio/libdeps/ambit/ArduinoJson/src -Ilib/openjii_proto \
+  -Itests/host_shim -I.pio/libdeps/ambit/ArduinoJson/src -Ilib/openjii_proto -Isrc \
   tests/openjii_proto_host.cpp lib/openjii_proto/openjii_proto.cpp \
+  src/serial.cpp src/spec_exposure_args.cpp \
   -o /tmp/ambit-host-tests/openjii_proto
 /tmp/ambit-host-tests/openjii_proto
 ```

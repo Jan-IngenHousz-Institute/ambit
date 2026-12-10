@@ -42,8 +42,8 @@
  *     Unscaled counts fit a uint16 at any exposure (the register is 16 bits);
  *     the Spec_COE*-weighted words do not, which is why get_PAR() saturates them.
  *   - The configured exposure, spec_exposure_get(), drives cmd 35 and its
- *     text/JSON mirrors. Their tier 1 divides gain and integration time back
- *     out, so chan[] and PAR do not move with it. */
+ *     text/JSON mirrors. Tier 1 divides by nominal gain and integration time.
+ *     The lamp run measured over 3% PAR bias above 8x. */
 
 /* One spectral read in unscaled counts, plus the settings it was taken under.
  * spec_acquire() programs the chip and fills these from the SAME exposure
@@ -94,7 +94,8 @@ bool spec_exposure_set(const ambit_calibration::SpecExposure &exposure);
 
 /* One dual-bank read at `exposure`, in unscaled counts. sat_mask is computed
  * against the 16-bit-capped full scale. Returns false, and sets out->fault, if
- * a register write or channel read failed or data-ready never came. */
+ * initialization, a bus transfer or the acquisition deadline failed. A failed
+ * read clears all ten counts and both saturation indicators. */
 bool spec_acquire(const ambit_calibration::SpecExposure &exposure, spec_raw_t *out);
 
 

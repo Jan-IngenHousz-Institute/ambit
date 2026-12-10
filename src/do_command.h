@@ -11,6 +11,7 @@
 #include "PAM.h"
 #include "core.h"
 #include "nvs1.h"
+#include "spec_exposure_args.h"
 #include <Preferences.h>
 
 int check_connections();
@@ -44,34 +45,6 @@ static void report_spec_save(const char *what, esp_err_t err){
   else Serial.printf("%s save failed: %s\n", what, esp_err_to_name(err));
 }
 
-/* Read an AS7341 exposure as three comma-separated tokens: gain ordinal, ATIME,
- * ASTEP. Strictly parsed, because Serial_Input_Long's atol() maps garbage to 0
- * and 0 is a valid gain (0.5x): a typo would be accepted, not refused. All three
- * tokens are always consumed so a bad value cannot leave the rest of the line
- * behind to be read as the next command. `present` reports whether any token
- * was given at all, which is how get_spec_raw tells "no one-shot requested"
- * from "a one-shot that must be refused". */
-static bool read_spec_exposure(ambit_calibration::SpecExposure *out, bool *present = nullptr){
-  uint32_t values[3] = {0};
-  bool parsed = true;
-  bool any = false;
-  for (uint8_t i = 0; i < 3; ++i){
-    char token[12] = {0};
-    Serial_Input_Chars(token, ",", 10, sizeof(token) - 1);
-    if (token[0] != '\0') any = true;
-    if (!ambit_calibration::parse_unsigned_value(token, ambit_calibration::SPEC_COUNT_MAX, &values[i])){
-      parsed = false;
-    }
-  }
-  if (present != nullptr) *present = any;
-  if (!parsed || !ambit_calibration::valid_spec_exposure(values[0], values[1], values[2])) return false;
-
-  out->gain = (uint8_t) values[0];
-  out->atime = (uint8_t) values[1];
-  out->astep = (uint16_t) values[2];
-  return true;
-}
-
 /* Both arrun and arrunt use exact-N EXT_SYNC pacing. Keep the console's
  * 16-slot protocol and output modes, and report errors explicitly: logging is
  * compiled out, so a silent failure looks like a hung device to the host. */
@@ -93,7 +66,7 @@ static void console_arrunt(const char* command = "arrunt"){
   if (rc != ARR_TRIG_OK) Serial.printf("ERROR %s %d\n", command, rc);
 }
 
-void do_command(char *choose){
+void do_command(char *choose, int delimiter){
 
     int setting;
   // char choose[50]; //buffer to hold commands
@@ -712,7 +685,8 @@ void do_command(char *choose){
       case hash("set_spec_exp"):
       {
         ambit_calibration::SpecExposure exposure = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
-        if (!read_spec_exposure(&exposure) ||
+        if (read_spec_exposure_args(Serial, delimiter, exposure) !=
+                ambit_calibration::SPEC_REQUEST_ONE_SHOT ||
             !ambit_calibration::valid_configured_spec_exposure(exposure)){
           Serial.println("Spectral exposure rejected");
           break;
@@ -740,12 +714,8 @@ void do_command(char *choose){
       case hash("get_spec_raw"):
       {
         ambit_calibration::SpecExposure one_shot = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
-        bool present = false;
-        const bool valid = read_spec_exposure(&one_shot, &present);
         const ambit_calibration::SpecRequestKind request =
-            !present ? ambit_calibration::SPEC_REQUEST_CONFIGURED
-          : valid    ? ambit_calibration::SPEC_REQUEST_ONE_SHOT
-                     : ambit_calibration::SPEC_REQUEST_REFUSED;
+            read_spec_exposure_args(Serial, delimiter, one_shot);
 
         core_spectrum_t m;
         core_read_spectrum(&m, request, &one_shot);

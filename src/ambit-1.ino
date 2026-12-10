@@ -106,9 +106,7 @@ void setup(){
     init_i2c_bus();
     init_spi_bus();
     adpd.begin();
-    if (as7341.begin()) ESP_LOGV(TAG, "AS7341 Found");
-    check_AS7341();
-    AS_LED_OFF();
+    if (check_AS7341()) AS_LED_OFF();
     mlx_init();
     CONNECTION_TYPE = CONNECTION_TYPES::COMPUTER;    
 
@@ -264,8 +262,9 @@ void loop(){
          * payload. Verb handlers still read their comma args with their own
          * terminators/timeouts, and do_command() already ignores an empty or
          * non-alphanumeric token quietly, so a bare newline stays silent. */
-        Serial_Input_Chars(choose, ":,\n", 200, sizeof(choose) - 1);
-        do_command(choose);
+        int delimiter;
+        Serial_Input_Chars(choose, ":,\n", 200, sizeof(choose) - 1, &delimiter);
+        do_command(choose, delimiter);
         host_last_activity_ms = millis();
 
     }

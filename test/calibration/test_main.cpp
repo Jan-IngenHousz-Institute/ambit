@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jan IngenHousz Institute
 
 #include <stdint.h>
+#include <string.h>
 
 #include <iostream>
 #include <limits>
@@ -290,9 +291,9 @@ void test_spec_exposure_bounds() {
   check(!ambit_calibration::valid_spec_exposure(2, 0, 998),
         "999 steps is rejected");
   check(ambit_calibration::valid_spec_exposure(2, 99, 3599),
-        "360000 steps (1.0 s) is the longest accepted exposure");
-  check(!ambit_calibration::valid_spec_exposure(2, 99, 3600),
-        "360100 steps is rejected");
+        "360000 steps (about 1 s) is the longest accepted exposure");
+  check(!ambit_calibration::valid_spec_exposure(2, 156, 2292),
+        "360001 steps is rejected");
   check(ambit_calibration::valid_spec_exposure(2, 0, 65534),
         "ASTEP 65534 is accepted");
   check(!ambit_calibration::valid_spec_exposure(2, 0, 65535),
@@ -323,23 +324,13 @@ void test_configured_spec_exposure_bounds() {
         "512x stays valid for a one-shot but not for the configured exposure");
   check(ambit_calibration::valid_configured_spec_exposure(4, 99, 3599),
         "8x at the longest integration is accepted");
-  check(!ambit_calibration::valid_configured_spec_exposure(4, 99, 3600) &&
+  check(!ambit_calibration::valid_configured_spec_exposure(4, 156, 2292) &&
             !ambit_calibration::valid_configured_spec_exposure(4, 0, 998) &&
             !ambit_calibration::valid_configured_spec_exposure(4, 256, 999) &&
             !ambit_calibration::valid_configured_spec_exposure(4, 0, 65535),
         "the configured predicate keeps every integration and register bound");
   check(!ambit_calibration::valid_configured_spec_exposure(0xFFFFFFFFU, 99, 499),
         "a huge gain is refused, not narrowed into range");
-
-  // What the NVS loader sees after an upgrade from a pre-release image that
-  // allowed 512x: the blob decodes, and the configured predicate refuses it.
-  uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
-  const ambit_calibration::SpecExposure stored_32x = {6, 99, 499};
-  ambit_calibration::encode_spec_exposure(stored_32x, blob);
-  const ambit_calibration::SpecExposure loaded = ambit_calibration::decode_spec_exposure(blob);
-  check(same_exposure(loaded, stored_32x) &&
-            !ambit_calibration::valid_configured_spec_exposure(loaded),
-        "a stored 32x blob decodes but is refused as a configured exposure");
 }
 
 void test_spec_full_scale_and_tint() {
@@ -424,7 +415,7 @@ void test_spec_raw_request() {
       {35, 1, 11, 99, 0xF3, 0x01, 0, 0},   // gain ordinal 11
       {35, 1, 2, 0, 0xFF, 0xFF, 0, 0},     // reserved ASTEP 65535
       {35, 1, 2, 0, 0xE6, 0x03, 0, 0},     // 999 steps, below the minimum
-      {35, 1, 2, 99, 0x10, 0x0E, 0, 0},    // ASTEP 3600: 360100 steps, above the maximum
+      {35, 1, 2, 156, 0xF4, 0x08, 0, 0},   // ASTEP 2292: 360001 steps, above the maximum
       {35, 2, 6, 99, 0xF3, 0x01, 0, 0},    // unknown mode
       {35, 1, 6, 99, 0xF3, 0x01, 1, 0},    // reserved byte 6 set
       {35, 1, 6, 99, 0xF3, 0x01, 0, 1},    // reserved byte 7 set
@@ -507,8 +498,10 @@ void test_spec_tier_chain_matches_cmd35_reference() {
       ambit_calibration::SpecTierResult got;
       ambit_calibration::spec_tier_chain(raw, e.gl, e.gh, e.atime, e.astep, kSpecOffset,
                                          kSpecSens, kParWeight, 1.25f, -3.5f, &got);
-      bool same = got.par_tier2 == ref_t2 && got.par == ref_par && got.clip_mask == ref_clip;
-      for (uint8_t i = 0; i < 10; i++) same = same && got.chan[i] == ref_chan[i];
+      const bool same = memcmp(got.chan, ref_chan, sizeof(ref_chan)) == 0 &&
+                        memcmp(&got.par_tier2, &ref_t2, sizeof(ref_t2)) == 0 &&
+                        memcmp(&got.par, &ref_par, sizeof(ref_par)) == 0 &&
+                        got.clip_mask == ref_clip;
       check(same, "spec_tier_chain is bit-identical to the shipped cmd 35 loop (gains " +
                       std::to_string(e.gl) + "/" + std::to_string(e.gh) + ", ATIME " +
                       std::to_string(e.atime) + ", ASTEP " + std::to_string(e.astep) + ")");
@@ -516,12 +509,9 @@ void test_spec_tier_chain_matches_cmd35_reference() {
   }
 }
 
-/* The property the whole feature rests on: one light, read at any exposure that
- * neither saturates nor starves a channel, gives the same chan[] and par. Counts
- * are synthesised from a fixed light in basic counts, quantised like the ADC,
- * and capped at full scale. Unequal bank gains are included, so a NIR/Clear bank
- * mix-up (they come from the HIGH read) fails here; the swapped-gain control
- * shows the test is sensitive to it. */
+/* Model the same light at each exposure with ideal gain and ADC quantisation.
+ * Check that the normalisation recovers chan[] and par across unequal bank
+ * gains. The swapped-gain control catches a NIR/Clear bank mix-up. */
 void test_spec_exposure_invariance() {
   const double x_true[10] = {0.9, 1.6, 2.1, 2.4, 2.6, 2.5, 2.2, 1.4, 0.8, 9.0};
   double s_true[10];

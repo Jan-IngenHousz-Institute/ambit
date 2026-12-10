@@ -46,13 +46,6 @@ StreamFn find_stream(const String& name) {
   return nullptr;
 }
 
-// Split a label into command name + comma-args ("set_currents,1,2,3" -> "set_currents","1,2,3").
-void split_label(const String& label, String& cmd, String& args) {
-  int comma = label.indexOf(',');
-  if (comma < 0) { cmd = label; args = ""; }
-  else { cmd = label.substring(0, comma); args = label.substring(comma + 1); }
-}
-
 // ── errors (§9) ─────────────────────────────────────────────────────────────
 void err(Print& out, const char* code, const char* k1 = nullptr, const String& v1 = String(),
          const char* k2 = nullptr, const String& v2 = String()) {
@@ -150,7 +143,7 @@ void handle_line(const String& line, Print& out) {
     SnapshotFn fn = find(cmd);
     if (!fn) { err(out, "unknown_command", "path", line); return; }
     JsonDocument doc; JsonVariant root = doc.to<JsonVariant>();
-    fn("", root);
+    fn(JsonString(), root);
     resolve_and_render(doc.as<JsonVariantConst>(), line.substring(dot + 1), line, out);
   } else {                                   // action form: cmd[,args]
     int comma = line.indexOf(',');
@@ -161,7 +154,7 @@ void handle_line(const String& line, Print& out) {
     SnapshotFn fn = find(cmd);
     if (!fn) { err(out, "unknown_command", "path", line); return; }
     JsonDocument doc; JsonVariant root = doc.to<JsonVariant>();
-    fn(args, root);
+    fn(comma < 0 ? JsonString() : JsonString(args.c_str(), args.length()), root);
     render_line_node(doc.as<JsonVariantConst>(), out); out.print('\n');
   }
 }
@@ -183,12 +176,17 @@ JsonArrayConst extract_list(JsonVariantConst req) {
 }
 
 // Emit one command's payload as strict JSON (one flat `set` element, §7.2).
-void emit_payload_json(const String& label, Print& out) {
-  String cmd, args; split_label(label, cmd, args);
+void emit_payload_json(JsonString label, Print& out) {
+  const char* text = label.c_str();
+  const char* comma = static_cast<const char*>(memchr(text, ',', label.size()));
+  const size_t cmd_length = comma ? static_cast<size_t>(comma - text) : label.size();
+  const String cmd(text, cmd_length);
+  const JsonString args = comma ? JsonString(comma + 1, label.size() - cmd_length - 1)
+                                : JsonString();
   StreamFn sfn = find_stream(cmd);
-  if (sfn) { sfn(args, out); return; }       // measurement writes its own JSON value
+  if (sfn) { sfn(String(args.c_str()), out); return; }
   SnapshotFn fn = find(cmd);
-  if (!fn) { out.print("{\"error\":\"unknown_command\",\"path\":\""); out.print(label); out.print("\"}"); return; }
+  if (!fn) { out.print("{\"error\":\"unknown_command\",\"path\":\""); out.print(text); out.print("\"}"); return; }
   JsonDocument doc; JsonVariant root = doc.to<JsonVariant>();
   fn(args, root);
   serializeJson(doc, out);                   // strict JSON, all strings quoted
@@ -212,13 +210,14 @@ void emit_payload_json(const String& label, Print& out) {
 void handle_command(JsonVariantConst req, Print& out) {
   const char* name = req["command"];
   String cmd(name);
-  String args;
-  if (req["params"].is<const char*>()) args = req["params"].as<const char*>();
+  const JsonVariantConst params = req["params"];
+  JsonString args = params.as<JsonString>();
+  if (!params.isUnbound() && args.isNull()) args = JsonString("");
 
   StreamFn sfn = find_stream(cmd);
   if (sfn) {
     out.print("{\"status\":\"success\",\"data\":");
-    sfn(args, out);
+    sfn(String(args.c_str()), out);
     out.print("}\n");
     return;
   }
@@ -266,14 +265,14 @@ void handle_json(const String& doc_str, Print& out) {
   out.print("\",\"sample\":[{\"protocol_id\":\"NaN\",\"set\":[");
   bool first = true;
   for (JsonObjectConst entry : list) {
-    const char* label = entry["label"];
+    const JsonString label = entry["label"].as<JsonString>();
     if (!label) continue;                    // §7.1 entries without a label are skipped
     uint16_t repeats = entry["protocol_repeats"] | 1;
     if (repeats == 0) repeats = 1;
     for (uint16_t r = 0; r < repeats; r++) { // flat: N consecutive elements (§7.2)
       if (!first) out.print(',');
       first = false;
-      emit_payload_json(String(label), out);
+      emit_payload_json(label, out);
     }
   }
   out.print("]}]}"); out.print(FRAME_TOKEN); out.print('\n');
@@ -352,6 +351,7 @@ void poll(Stream& io) {
         s_rx.trim();
         if (s_rx.length() > 0) { handle_json(s_rx, io); io.flush(); }
         reset_rx();
+        return;  // the next frame may belong to a different UART dialect
       }
     }
 
