@@ -388,6 +388,22 @@ clear. Test A uses the published v1.4.0 binary as its reference.
 [USB console screenshot](images/as7341-exposure/baseline-usb.png) ·
 [Console text](images/as7341-exposure/baseline-usb.txt)
 
+**2026-12-10, PR #13 on AD89 and AD81.** The reference was the published v1.4.0 binary. The candidate was CI build `672310d`, app SHA-256 `5aa4e498a002cb142d0d2e66f435004c4ec32dbc10fe789c92c287797e42f450`. Test A recorded bytes read and written by the v2.23.0 Ambyte UART driver running in S3 RAM on channel 2. The gateway booted its installed firmware again after capture. The fault tests used a temporary, instrumented leaf image.
+
+| Check | Observed on the connected hardware |
+| --- | --- |
+| Reference and candidate on AD81 | 13 binary requests matched on framing and fixed fields. Cmd 20 returned 8 arrays and cmd 21 returned 10. All header and data checksums verified. |
+| Mode-0 cmd 35 | `A1` + 80 bytes + `F0`, starting `01 63 02 02 F3 01`. Cmd 31 returned 24 payload bytes. |
+| Stored-gain upgrade on AD89 | The pre-cap `76adee1` image saved and measured `6,99,499`. After OTA the candidate reported and measured `2,99,499` without an NVS erase. |
+| Valid stored gain on AD81 | `4,99,499` survived reboot. A default-exposure one-shot preserved the setting. Rejected setters preserved the default in a separate check. Both leaves finished at 2/99/499. |
+| Shortest and longest one-shots | 51.6 ms and 2048.3 ms on the wire, for 2.78 and 1,000.8 ms per bank. |
+| Failed high bank | With the ADC held stopped, the long exposure returned in 3.17 s. An I²C read sent to the empty address returned in 0.32 s. Both reads set bit 3 and returned ten zero counts. Cmd 31 returned ten zero words and zero PAR. The next healthy exposure cleared bit 3. |
+| Split text setter | The gateway paused 30.0 ms before the last digit of ASTEP. The queued getter returned 499. An unterminated setter was rejected and the stored exposure remained 2/99/499. |
+
+The stock gateway resumed `default-multichannel` and reported AD89 and AD81 at 1.5.0 with their original calibration IDs, `1511e484` and `c96cda1b`. On AD81, cmd 32 returned leaf / chip temperatures of -0.1 / 388.4 °C on published v1.4.0 and -0.1 / 388.4 °C on the candidate. **The cmd 32 temperature plausibility check failed on both images.** On v1.4.0, replaying the cmd 34 ambient words (`3, 0`) with the board’s cmd 33 calibration gives 388.47 °C. Both versions use the same MLX90632 driver.
+
+The largest default-exposure reference counts during the bracketed sequence were 0 on AD89 and 0 on AD81. Both are below the 200-count floor for the per-channel gain tolerance. The December 2 lamp run remains the accuracy evidence through 8×. At 512×, switching the on-board 16 mA light off, on and off gave peak channel counts of 32 / 201 / 32 on AD89 and 4 / 230 / 5 on AD81. [Machine-readable capture](images/as7341-exposure/wire-and-bench.json) · [Candidate console](images/as7341-exposure/candidate-usb.png) · [Wire and fault capture](images/as7341-exposure/wire-and-faults.png)
+
 **Focused check for sweep-#4 inc 1** (the send block is shared by both transports, so verify
 both halves):
 
