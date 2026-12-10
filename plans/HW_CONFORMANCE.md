@@ -384,8 +384,9 @@ touches `run_esp.cpp` or `data_utils.cpp`'s FSM (Step 5 onward).
 channel 0 (AD89) and channel 2 (AD81), cmd 33/2 reported `1.4.0`, but `hello`
 identified both installed images as `1.4.0-rc.1`. Both answered cmd 31 and
 returned the expected format-1 cmd 35 exposure (2/99/499) with fault bit 3
-clear. This identifies the starting images. Test A uses the published v1.4.0
-binary as its reference.
+clear. Test A uses the published v1.4.0 binary as its reference.
+[USB console screenshot](images/as7341-exposure/baseline-usb.png) ·
+[Console text](images/as7341-exposure/baseline-usb.txt)
 
 **Focused check for sweep-#4 inc 1** (the send block is shared by both transports, so verify
 both halves):
