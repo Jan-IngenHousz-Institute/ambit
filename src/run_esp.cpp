@@ -8,6 +8,9 @@
 #include "nvs1.h"
 #include <Update.h>
 #include "esp_ota_ops.h"
+#ifdef AMBIT_XMAS
+#include "xmas.h"
+#endif
 
 #define TAG "ESP"
 #define ESP_CMD_HEADER 160
@@ -649,6 +652,30 @@ int do_esp_cmd(){
         Serial.write(ESP_CMD_END);
     }
     break;
+
+#ifdef AMBIT_XMAS
+    // ── Christmas-lights demo image only (xmas.h). Ids 60/61 are outside every frozen
+    // command the stock image answers; a stock image logs "Bad command" and sends
+    // nothing, so a host sees a timeout, never a misread. Both are acked at once.
+    case 60: // XMAS_FX: cmd_arr[1] = effect, cmd_arr[2..3] = argument (LE u16)
+    {
+        const bool ok = xmas_fx(cmd_arr[1], (uint16_t)cmd_arr[2] | ((uint16_t)cmd_arr[3] << 8));
+        Serial.write(ESP_CMD_DONE);
+        Serial.write(ok ? 0 : 1);
+        Serial.write(ESP_CMD_END);
+    }
+    break;
+
+    case 61: // XMAS_STATUS: 16-byte packed engine state
+    {
+        xmas_status_t st;
+        xmas_status(&st);
+        Serial.write(ESP_CMD_DONE);
+        Serial.write((uint8_t*) &st, sizeof st);
+        Serial.write(ESP_CMD_END);
+    }
+    break;
+#endif
 
     default:
         ESP_LOGE(TAG, "Bad command");

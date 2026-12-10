@@ -78,6 +78,10 @@ void ambit_light_sleep(){
  
 int serial_read_until(uint8_t target1, uint8_t target2 = 0, uint8_t target3 = 0, uint16_t timeout = 20, bool remove = false);
 uint16_t flush_serial(uint8_t timeout);
+#ifdef AMBIT_XMAS
+#include "xmas.h"      // Christmas-lights demo image: the show runs where the stock image idles
+#endif
+
 void setup(){
     esp_timer_early_init();
     pinMode(STF_FLASH_PIN, OUTPUT);
@@ -125,6 +129,10 @@ void setup(){
 
     frontend_json_register();
 
+#ifdef AMBIT_XMAS
+    xmas_begin();
+#endif
+
     esp_sleep_enable_timer_wakeup(10000000);
     
 
@@ -171,6 +179,14 @@ void loop(){
             if (c == 255) Serial.read();
             if (c < 255) break;
         }else{
+#ifdef AMBIT_XMAS
+            /* Demo image: the show is the idle activity. No light sleep (the LED
+             * would freeze and a wake would eat bytes for nothing), no latch
+             * release; a host byte still gets the stock router below. */
+            xmas_step();
+            delay(2);
+            continue;
+#endif
             if (host_latch == HOST_TEXT){
                 if (millis() - host_last_activity_ms > TEXT_LATCH_RELEASE_MS){
                     host_latch = HOST_UNKNOWN;

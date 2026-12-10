@@ -1,4 +1,7 @@
 #include "nvs1.h"
+#ifdef AMBIT_XMAS
+#include "xmas.h"
+#endif
 #include "src/mlx90632/u_mlx.h"
 #include <Preferences.h>
 #include "nvs.h"
@@ -178,6 +181,13 @@ static void get_FW_info(void){
     ambit_FW_info.hw_rev = preferences.getUChar("hw_rev", 0);
     preferences.end();
     ambit_FW_info.Checksum = 0xFF & ((MAJOR_VERSION << 4) | (MINOR_VERSION << 2) | (BATCH_VERSION << 0));
+#ifdef AMBIT_XMAS
+    // Demo image marker in the formerly-reserved bytes (never read by a stock host; the
+    // 48-byte layout is untouched). The xmas Ambyte pushes this image to any board whose
+    // cmd 33/2 reply lacks it, and knows a board is back on a release image when it is gone.
+    memcpy(ambit_FW_info.reserved, "XMAS", 4);
+    ambit_FW_info.reserved[4] = AMBIT_XMAS_IMAGE_VER;
+#endif
 
     return;
 }
