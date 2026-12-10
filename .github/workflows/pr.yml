@@ -18,7 +18,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   host-tests:
-    name: Host unit and release-boundary tests
+    name: Host unit tests
     needs: validate-pr
     runs-on: ubuntu-latest
     steps:
