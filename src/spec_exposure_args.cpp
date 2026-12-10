@@ -7,7 +7,7 @@ namespace {
 
 constexpr size_t FIELD_MAX = 11;  // the console's exposure token buffer minus its NUL
 constexpr size_t ARGS_MAX = 3 * FIELD_MAX + 2;
-constexpr uint32_t ARGS_IDLE_MS = 10;
+constexpr uint32_t INTER_BYTE_TIMEOUT_MS = 200;  // matches the console verb reader
 
 }  // namespace
 
@@ -53,22 +53,23 @@ ambit_calibration::SpecRequestKind read_spec_exposure_args(
   size_t length = 0;
   bool overflow = false;
   uint32_t last_byte = millis();
-  while (millis() - last_byte <= ARGS_IDLE_MS) {
+  while (millis() - last_byte <= INTER_BYTE_TIMEOUT_MS) {
     const int next = io.peek();
     if (next < 0) continue;
     if (next > 127) break;  // leave a binary frame for the router
     io.read();
     if (next == '\n' || next == '\r') {
       if (next == '\r' && io.peek() == '\n') io.read();
-      break;
+      if (overflow || (command_delimiter != ',' && command_delimiter != ':')) {
+        return SPEC_REQUEST_REFUSED;
+      }
+      return parse_spec_exposure_args(args, length, exposure);
     }
     last_byte = millis();
     // Keep draining this command even after it outgrows the buffer.
     if (length < sizeof(args)) args[length++] = static_cast<char>(next);
     else overflow = true;
   }
-  if (overflow || (command_delimiter != ',' && command_delimiter != ':')) {
-    return SPEC_REQUEST_REFUSED;
-  }
-  return parse_spec_exposure_args(args, length, exposure);
+  // A partial ASTEP can itself be a valid number. Only its line ending completes it.
+  return SPEC_REQUEST_REFUSED;
 }

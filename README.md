@@ -260,7 +260,9 @@ accepts 0.5× through 8×. In the 2026-12-02 lamp run, these gain settings staye
 within 3 % of the 2× PAR reading. Gains above 8× are available for one-shot
 characterization through command 35 and `get_spec_raw`, up to 512× (ordinal 10).
 One-shot exposures apply to a single reading and are never saved.
-The lamp run measured 3.2 % less PAR at 16× and about 10 % less at 512×.
+The lamp run measured 3.2 % less PAR at 16×. At 512× some channels saturated.
+The channels that stayed below saturation gave an estimated 10 % shortfall in
+gain-normalized counts relative to 2×.
 See [the lamp results](plans/HW_CONFORMANCE.md#7-re-verification-log-changes-that-require-re-running-this-gate).
 
 ATIME accepts 0–255 and ASTEP accepts 0–65534. The product `(atime+1)·(astep+1)`
@@ -269,6 +271,8 @@ commands are available in the JSON envelope, which returns structured fields
 and error codes. An omitted exposure in `get_spec_raw` uses the saved setting.
 If an exposure is supplied, pass exactly three numbers. A malformed exposure
 returns a reading at the saved setting with flag bit 4 set.
+End text exposure arguments with LF, CR or CRLF. A gap longer than 200 ms
+within the arguments rejects the request and leaves the saved exposure intact.
 See [the command 35 request and reply layout](plans/HW_CONFORMANCE.md#6-reference--get_spec_raw-cmd-35-payload-layout).
 
 Binary command 31 and text/JSON `PAR` / `get_par` always measure at the

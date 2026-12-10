@@ -25,19 +25,22 @@ struct FakeSerial : public Stream {
   std::string rx;
   std::string tx;
   size_t pos = 0;
+  size_t pause_at = std::string::npos;
+  unsigned pause_ms = 0;
   int available() override {
+    if (pos == pause_at && pause_ms > 0) {
+      --pause_ms;
+      ++g_host_millis;
+      return 0;
+    }
     if (pos == rx.size()) ++g_host_millis;
     return (int)(rx.size() - pos);
   }
-  int read() override { return pos < rx.size() ? (unsigned char)rx[pos++] : -1; }
-  int peek() override {
-    if (pos < rx.size()) return (unsigned char)rx[pos];
-    ++g_host_millis;
-    return -1;
-  }
+  int read() override { return available() ? (unsigned char)rx[pos++] : -1; }
+  int peek() override { return available() ? (unsigned char)rx[pos] : -1; }
   void flush() override {}
   size_t write(uint8_t c) override { tx += (char)c; return 1; }
-  void feed(const char* s) { rx = s; pos = 0; tx.clear(); }
+  void feed(const char* s) { rx = s; pos = 0; tx.clear(); pause_ms = 0; }
 };
 
 static FakeSerial io;
@@ -115,14 +118,25 @@ static void test_text_exposure() {
     read_verb("hello");
   }
 
-  io.feed("set_spec_exp,4,99,499");
+  io.feed("set_spec_exp,4,99,499\nhello\n");
+  io.pause_at = strlen("set_spec_exp,4,99,49");
+  io.pause_ms = 15;
   assert(read_spec_exposure_args(io, read_verb("set_spec_exp"), exposure) == SPEC_REQUEST_ONE_SHOT);
+  assert(exposure.astep == 499);
+  read_verb("hello");
+
+  io.feed("set_spec_exp,4,99,49");
+  assert(read_spec_exposure_args(io, read_verb("set_spec_exp"), exposure) == SPEC_REQUEST_REFUSED);
+  assert(exposure.astep == 499);
   io.feed("get_spec_raw");
   assert(read_spec_exposure_args(io, read_verb("get_spec_raw"), exposure) == SPEC_REQUEST_CONFIGURED);
 
-  io.feed("get_spec_raw,4,99,499\xAA\xAA");
+  io.feed("get_spec_raw,4,99,499\r\xAA\xAA");
   assert(read_spec_exposure_args(io, read_verb("get_spec_raw"), exposure) == SPEC_REQUEST_ONE_SHOT);
   assert(io.peek() == 0xAA);
+  io.feed("set_spec_exp,4,99,49\xAA\xAA");
+  assert(read_spec_exposure_args(io, read_verb("set_spec_exp"), exposure) == SPEC_REQUEST_REFUSED);
+  assert(exposure.astep == 499 && io.peek() == 0xAA);
 }
 
 static void test_json_exposure() {
