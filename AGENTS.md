@@ -114,3 +114,7 @@ Calibratron, the FW token is additive), and the JSON `hello`/envelope identity.
 - License: CERN-OHL-S-2.0 (hardware-adjacent open license — keep headers/attribution).
 - Vendored driver libs under `src/src/` (as7341, adpd, mlx90632) are third-party
   imports; don't reformat or "clean up" wholesale.
+
+## Releases
+
+Releases follow the org standard in [RELEASES.md](https://github.com/Jan-IngenHousz-Institute/.github/blob/main/RELEASES.md), and the `Release standard` check enforces it. Change that page before adding a release pin, gate or mechanism here.
