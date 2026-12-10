@@ -307,9 +307,7 @@ int do_esp_cmd(){
     {
         /* Additive with respect to cmd 31, which keeps its exact 24-byte payload
          * for deployed ambytes that have no way to negotiate. This command's own
-         * payload was redefined before it ever shipped (no tag contains it, and
-         * the ambyte protocol header has no opcode 35), so `format` stays 1
-         * rather than burning a value on a layout no host ever observed.
+         * 80-byte format 1 payload has been in releases since v1.2.0.
          *
          * Request bytes 1-7 carry an optional one-shot exposure (decoded by
          * ambit_calibration::decode_spec_raw_request, which documents them):
@@ -318,7 +316,7 @@ int do_esp_cmd(){
          *    cmd[2]     gain ordinal
          *    cmd[3]     ATIME
          *    cmd[4..5]  ASTEP, little-endian
-         *    cmd[6..7]  reserved, 0
+         *    cmd[6..7]  reserved, 0 in mode 1 (mode 0 ignores bytes 2–7)
          *
          * All-zero is mode 0, which is exactly what the Ambyte and the
          * Calibratron send today, so neither changes behaviour. A one-shot
@@ -350,9 +348,7 @@ int do_esp_cmd(){
          *                           bit0 = a channel hit digital full scale
          *                           bit1 = a channel clipped at its dark offset
          *                           bit2 = AS7341 analog saturation (ASAT)
-         *                           bit3 = acquisition fault: an exposure
-         *                                  register write, data-ready wait
-         *                                  or channel read failed
+         *                           bit3 = acquisition failed; raw[] is zero
          *                           bit4 = requested one-shot refused; the
          *                                  reading used the configured
          *                                  exposure (only a host sending a

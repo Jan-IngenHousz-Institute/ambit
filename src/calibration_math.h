@@ -278,17 +278,16 @@ inline SpecExposure decode_spec_exposure(const uint8_t in[SPEC_EXPOSURE_BLOB_BYT
  *     cmd[2]     gain ordinal
  *     cmd[3]     ATIME
  *     cmd[4..5]  ASTEP, little-endian
- *     cmd[6..7]  reserved, must be 0
+ *     cmd[6..7]  reserved, must be 0 in mode 1
  *
  * Mode 0 ignores the rest, and it is what every shipped host already sends: the
  * Ambyte builds {35,0,0,0,0,0,0,0} and the Calibratron zero-pads its frames. A
  * one-shot never reaches NVS or the configured exposure, which is what lets the
  * Calibratron compare two exposures A-B-A without writing flash.
  *
- * Anything else is REFUSED rather than guessed at: an unknown mode, an exposure
- * outside the shared bounds, or non-zero reserved bytes (so a future host using
- * them gets a visible refusal from this image, not a silent misreading). The
- * caller then measures at the configured exposure and sets flags bit 4. */
+ * An unknown mode, an out-of-range one-shot or nonzero reserved bytes in
+ * mode 1 cause a refusal. The caller measures at the configured exposure
+ * and sets flags bit 4. */
 constexpr uint8_t SPEC_REQUEST_MODE_CONFIGURED = 0;
 constexpr uint8_t SPEC_REQUEST_MODE_ONE_SHOT = 1;
 constexpr size_t SPEC_REQUEST_BYTES = 8;   // the opcode plus the seven above
