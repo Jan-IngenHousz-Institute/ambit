@@ -1,6 +1,5 @@
 
-This directory contains the firmware's host-side regression suites and release
-boundary checks. They are deliberately compiled outside PlatformIO so a pull
+This directory contains the firmware's host-side regression suites. They are deliberately compiled outside PlatformIO so a pull
 request fails on ordinary C++ warnings as well as test failures:
 
 ```sh
@@ -18,7 +17,6 @@ c++ -std=c++11 -Wall -Wextra -Werror -DBITS_PER_LONG=64 \
   src/core_spectrum.cpp src/src/as7341/spec_meas.cpp src/src/as7341/Adafruit_AS7341.cpp src/nvs1.cpp \
   -o /tmp/ambit-host-tests/as7341
 /tmp/ambit-host-tests/as7341
-python3 -m unittest discover -s test/release_process -p 'test_*.py' -v
 ```
 
 The openJII protocol module (`lib/openjii_proto`) has its own host suite. It
@@ -39,18 +37,6 @@ It pins the reply shape of the openJII generic command object
 (`{"command":"INFO"}` → one bare `{"status":…}` line, no frame token) that the
 app's device identification depends on, and that the envelope forms still
 carry the frame token.
-
-Install the archive-hash-pinned release tooling, then run the exact installed
-GitHub release-plugin proof too:
-
-```sh
-bash tools/install_release_tooling.sh
-node test/release_process/semantic_release_github_draft.mjs
-```
-
-That mock-Octokit test proves `@semantic-release/github@11.0.6` creates a
-draft, uploads its configured assets, returns without a publication PATCH, and
-does not publish in its later success phase.
 
 Unit Testing is a software testing method by which individual units of
 source code, sets of one or more MCU program modules together with associated

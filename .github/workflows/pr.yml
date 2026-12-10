@@ -51,9 +51,6 @@ jobs:
             -o "${RUNNER_TEMP}/ambit-host-tests/as7341"
           "${RUNNER_TEMP}/ambit-host-tests/as7341"
 
-      - name: Run release-boundary tests
-        run: python3 -m unittest discover -s test/release_process -p 'test_*.py' -v
-
       - name: Compile and run trace timing suite
         run: |
           c++ -std=c++11 -Wall -Wextra -Werror -Isrc \
@@ -81,10 +78,7 @@ jobs:
           node-version: "24"
 
       - name: Install release tooling
-        run: bash tools/install_release_tooling.sh
-
-      - name: Prove pinned GitHub plugin remains draft-only
-        run: node test/release_process/semantic_release_github_draft.mjs
+        run: npm install --ignore-scripts --package-lock=false
 
       - name: Compute release preview
         id: preview

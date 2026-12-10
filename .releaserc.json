@@ -39,8 +39,7 @@
         "failComment": false,
         "failTitle": false,
         "releasedLabels": false,
-        "addReleases": false,
-        "draftRelease": true
+        "addReleases": false
       }
     ]
   ]
