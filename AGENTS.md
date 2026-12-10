@@ -26,9 +26,9 @@ the openJII app and the Calibratron (text console), and the openJII JSON envelop
   that artifact bit-identically and publishes the GitHub release (app image,
   bootloader, partitions, boot_app0, `manifest.json` with offsets + sha256). The
   Calibratron flashes devices from these release assets.
-- No automated test suite. The regression gate for anything touching `run_esp.cpp`,
-  the `data_utils.cpp` FSM, or the `loop()` router is the hardware conformance
-  procedure in `plans/HW_CONFORMANCE.md` (byte-diff against a real Ambyte).
+- [PR CI](.github/workflows/pr.yml) runs host tests and builds the firmware. Changes
+  to `run_esp.cpp`, the `data_utils.cpp` FSM, or the `loop()` router also require the
+  [hardware conformance procedure](plans/HW_CONFORMANCE.md) against a real Ambyte.
 
 ## Architecture — one CORE + one CONFIG + thin transport adapters, routed at runtime
 
@@ -87,6 +87,11 @@ element. Rules:
   sees normalized values.
 - The cmd 33/2 fw-info struct is 48 bytes with fixed offsets; `hw_rev` lives in the
   first formerly-reserved byte (old readers never looked at it). Do not move fields.
+- cmd 31 (and text/JSON `PAR`/`get_par`) always measures the AS7341 at 2× / ATIME 99 /
+  ASTEP 499: its integer weights and `spec_coef` were fitted there. Only cmd 35 and
+  `get_spec_raw` use the configurable exposure (`set_spec_exp`). cmd 35 request bytes 1-7
+  are all zero in deployed Ambyte requests. Byte 1 selects mode 0, configured exposure,
+  and the firmware ignores bytes 2-7 in that mode.
 - Any change to the binary path or the router re-runs `plans/HW_CONFORMANCE.md`.
 - UART0 doubles as the log console; setup silences all ESP logging, and nothing may
   `printf` outside explicit console replies — ASCII in front of a binary frame breaks

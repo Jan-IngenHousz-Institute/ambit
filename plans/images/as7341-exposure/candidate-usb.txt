@@ -1,0 +1,27 @@
+Ambyte USB console, AD89 and AD81
+
+AD89 on the pre-cap firmware
+ch0 (39 bytes): NEW AD89 Ready FW:1.5.0-precap.76adee1
+ch0 (17 bytes): spec_exp:6,99,499
+  exposure: atime=99 astep=499 tint=139.000 ms gain_low=6 (x32.0) gain_high=6 (x32.0)
+
+Stock Ambyte installing the PR firmware on both boards
+W (427347) ambit_ota: AMBIT1 image confirmed — rollback cancelled
+W (525337) ambit_ota: AMBIT3 image confirmed — rollback cancelled
+AMBIT OTA all: 2/2 present channels updated
+
+ch0 (24 bytes): NEW AD89 Ready FW:1.5.0
+ch0 (17 bytes): spec_exp:2,99,499
+AMBIT1 spectrum raw (cmd 35, format 1)
+  exposure: atime=99 astep=499 tint=139.000 ms gain_low=2 (x2.0) gain_high=2 (x2.0)
+  flags=0x0002 sat=0 clip=1 asat=0 fault=0 | par_weight_fit=0 tier3_stored=0
+  raw (F1..F8,NIR,Clr): 0 0 0 0 0 0 0 0 0 0
+  PAR=0.00 (tier 3)  par_tier2=0
+
+ch2 (24 bytes): NEW AD81 Ready FW:1.5.0
+ch2 (17 bytes): spec_exp:2,99,499
+AMBIT3 spectrum raw (cmd 35, format 1)
+  exposure: atime=99 astep=499 tint=139.000 ms gain_low=2 (x2.0) gain_high=2 (x2.0)
+  flags=0x0002 sat=0 clip=1 asat=0 fault=0 | par_weight_fit=0 tier3_stored=0
+  raw (F1..F8,NIR,Clr): 0 0 0 0 0 0 0 0 0 0
+  PAR=0.00 (tier 3)  par_tier2=0

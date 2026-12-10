@@ -1,0 +1,26 @@
+Initial firmware on the bench, 10 December 2026
+Ambyte 2.23.0. AD89 on channel 0 and AD81 on channel 2, both 1.4.0-rc.1.
+
+ambyte>  ambit_spec_raw 0
+AMBIT1 spectrum raw (cmd 35, format 1)
+  exposure: atime=99 astep=499 tint=139.000 ms gain_low=2 (x2.0) gain_high=2 (x2.0)
+  flags=0x0002 sat=0 clip=1 asat=0 fault=0 | par_weight_fit=0 tier3_stored=0
+  sat_mask=0x000 clip_mask=0x083
+  raw (F1..F8,NIR,Clr): 0 0 1 1 1 1 2 1 2 5
+  cal: 0 0 0.02932 0.1444 0.1208 0.0921 0.2645 0 0.03581 0.473
+  PAR=0.83 (tier 3)  par_tier2=0.83267
+
+ambyte>  ambit_spec_raw 2
+AMBIT3 spectrum raw (cmd 35, format 1)
+  exposure: atime=99 astep=499 tint=139.000 ms gain_low=2 (x2.0) gain_high=2 (x2.0)
+  flags=0x0002 sat=0 clip=1 asat=0 fault=0 | par_weight_fit=0 tier3_stored=0
+  sat_mask=0x000 clip_mask=0x0ff
+  raw (F1..F8,NIR,Clr): 0 0 0 0 0 0 0 0 1 1
+  cal: 0 0 0 0 0 0 0 0 0.01502 0.01885
+  PAR=-0.06 (tier 3)  par_tier2=-0.059249
+
+ambyte>  ambit_spec 0
+AMBIT1 spectrum: 0 0 11 10 10 9 14 4 2 5  PAR=0.38
+
+ambyte>  ambit_spec 2
+AMBIT3 spectrum: 0 0 0 0 0 0 0 0 1 1  PAR=-0.01

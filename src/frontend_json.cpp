@@ -19,13 +19,14 @@
 #include "config.h"
 #include "PAM.h"
 #include "core.h"
+#include "spec_exposure_args.h"
 #include "trace_v3.h"
 
 extern ADPD6 adpd;   // defined in ambit-1.ino
 
 // ── snapshot command handlers (command-as-root, §2.1) ───────────────────────
 
-static void cmd_hello(const String& args, JsonVariant root) {
+static void cmd_hello(JsonString, JsonVariant root) {
   root["device"]  = "Ambit";
   root["version"] = AMBIT_FW_VERSION;   // build-injected, same source as cmd 33/2 and text hello
   root["name"]    = ambit_calibration_local.ambit_name;
@@ -44,7 +45,7 @@ static void cmd_hello(const String& args, JsonVariant root) {
 // sensor_id so both identify the same unit. Keep the line short: the ambyte's
 // `uart_query` bench tool caps a reply line at 255 bytes, and a dev build's
 // git-describe version string is long.
-static void cmd_INFO(const String& args, JsonVariant root) {
+static void cmd_INFO(JsonString, JsonVariant root) {
   char sensor_id[18];
   ambit_trace_v3::format_sensor_id(ESP.getEfuseMac(), sensor_id);
   root["device_name"]      = ambit_calibration_local.ambit_name;
@@ -53,7 +54,7 @@ static void cmd_INFO(const String& args, JsonVariant root) {
   root["firmware_version"] = AMBIT_FW_VERSION;
 }
 
-static void cmd_temp(const String& args, JsonVariant root) {
+static void cmd_temp(JsonString, JsonVariant root) {
   double leaf, ambient, reflect;
   int16_t a1, a2, a3, a4;
   mlx_measure(&leaf, &ambient, &reflect, &a1, &a2, &a3, &a4);
@@ -62,7 +63,7 @@ static void cmd_temp(const String& args, JsonVariant root) {
   root["reflect"] = reflect;
 }
 
-static void cmd_get_par(const String& args, JsonVariant root) {
+static void cmd_get_par(JsonString, JsonVariant root) {
   uint16_t spec[10];
   float par = get_PAR(spec);
   root["par_raw"] = par;
@@ -70,12 +71,73 @@ static void cmd_get_par(const String& args, JsonVariant root) {
   for (int i = 0; i < 10; i++) ch.add(spec[i]);
 }
 
-static void cmd_PAR(const String& args, JsonVariant root) {
+static void cmd_PAR(JsonString, JsonVariant root) {
   uint16_t spec[10];
   float par = get_PAR(spec) * ambit_calibration_local.spec_coef;
   root["par"] = par;
   JsonArray ch = root["channels"].to<JsonArray>();
   for (int i = 0; i < 10; i++) ch.add(spec[i]);
+}
+
+// ── AS7341 exposure and the cmd 35 mirror ───────────────────────────────────
+static void put_spec_exposure(JsonVariant root, const ambit_calibration::SpecExposure& e) {
+  root["gain"]    = e.gain;
+  root["atime"]   = e.atime;
+  root["astep"]   = e.astep;
+  root["tint_ms"] = ambit_calibration::spec_tint_ms(e.atime, e.astep);
+}
+
+// get_spec_exp: the exposure cmd 35 and get_spec_raw measure at.
+static void cmd_get_spec_exp(JsonString, JsonVariant root) {
+  put_spec_exposure(root, spec_exposure_get());
+}
+
+// set_spec_exp,<gain>,<atime>,<astep>: persisted in NVS, gain 8x at most (the
+// configured bound in calibration_math.h; one-shots still reach 512x). The reply
+// always carries the exposure now in effect, so a refused write still tells the
+// host what is set.
+static void cmd_set_spec_exp(JsonString args, JsonVariant root) {
+  ambit_calibration::SpecExposure e = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+  if (parse_spec_exposure_args(args.c_str(), args.size(), e) !=
+          ambit_calibration::SPEC_REQUEST_ONE_SHOT ||
+      !ambit_calibration::valid_configured_spec_exposure(e)) {
+    root["error"] = "bad_spec_exp";
+    root["saved"] = false;
+  } else {
+    const esp_err_t err = save_spec_exposure(e);
+    root["saved"] = (err == ESP_OK);
+    if (err != ESP_OK) {
+      root["error"]  = "spec_exp_save_failed";
+      root["detail"] = esp_err_to_name(err);
+    }
+  }
+  put_spec_exposure(root, spec_exposure_get());
+}
+
+// get_spec_raw[,<gain>,<atime>,<astep>]: cmd 35's reading under its field names.
+// Arguments are a one-shot exposure; an invalid one sets flags bit 4 and the
+// reading uses the configured exposure, exactly as cmd 35 does.
+static void cmd_get_spec_raw(JsonString args, JsonVariant root) {
+  ambit_calibration::SpecExposure one_shot = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+  const ambit_calibration::SpecRequestKind request =
+      parse_spec_exposure_args(args.c_str(), args.size(), one_shot);
+
+  core_spectrum_t m;
+  core_read_spectrum(&m, request, &one_shot);
+
+  root["atime"]     = m.raw.atime;
+  root["astep"]     = m.raw.astep;
+  root["gain_low"]  = m.raw.gain_low;
+  root["gain_high"] = m.raw.gain_high;
+  root["flags"]     = m.flags;
+  root["sat_mask"]  = m.raw.sat_mask;
+  root["clip_mask"] = m.tier.clip_mask;
+  JsonArray raw = root["raw"].to<JsonArray>();
+  for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; i++) raw.add(m.raw.raw[i]);
+  JsonArray chan = root["chan"].to<JsonArray>();
+  for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; i++) chan.add(m.tier.chan[i]);
+  root["par"]       = m.tier.par;
+  root["par_tier2"] = m.tier.par_tier2;
 }
 
 // ── measurement command (one streamed JSON value per envelope slot) ─────────
@@ -202,14 +264,16 @@ static void cmd_arrunt(const String& args, Print& out) {
 
 // ── config setters (snapshot: ack with the applied values; command-as-root) ──
 // 0-indexed values; they take effect on the next run (core marks config dirty).
-static void cmd_set_currents(const String& args, JsonVariant root) {
+static void cmd_set_currents(JsonString params, JsonVariant root) {
+  const String args(params.c_str());
   core_set_currents((uint8_t) arg_long(args, 0), (uint8_t) arg_long(args, 1), (uint8_t) arg_long(args, 2));
   root["I620"] = adpd_current_config.I620;
   root["I720"] = adpd_current_config.I720;
   root["IR"]   = adpd_current_config.IR;
 }
 
-static void cmd_set_gains(const String& args, JsonVariant root) {
+static void cmd_set_gains(JsonString params, JsonVariant root) {
+  const String args(params.c_str());
   core_set_gains((uint8_t) arg_long(args, 0), (uint8_t) arg_long(args, 1), (uint8_t) arg_long(args, 2),
                  (uint8_t) arg_long(args, 3), (uint8_t) arg_long(args, 4), (uint8_t) arg_long(args, 5));
   root["Fluo"]    = adpd_gains_config.Fluo;
@@ -221,13 +285,13 @@ static void cmd_set_gains(const String& args, JsonVariant root) {
 }
 
 // ── config getters (read back the staged config; command-as-root) ───────────
-static void cmd_get_currents(const String& args, JsonVariant root) {
+static void cmd_get_currents(JsonString, JsonVariant root) {
   root["I620"] = adpd_current_config.I620;
   root["I720"] = adpd_current_config.I720;
   root["IR"]   = adpd_current_config.IR;
 }
 
-static void cmd_get_gains(const String& args, JsonVariant root) {
+static void cmd_get_gains(JsonString, JsonVariant root) {
   root["Fluo"]    = adpd_gains_config.Fluo;
   root["FluoRef"] = adpd_gains_config.FluoRef;
   root["IR"]      = adpd_gains_config.IR;
@@ -247,6 +311,9 @@ void frontend_json_register() {
   ojii::on("temp",    cmd_temp);
   ojii::on("get_par", cmd_get_par);
   ojii::on("PAR",     cmd_PAR);
+  ojii::on("get_spec_exp", cmd_get_spec_exp);
+  ojii::on("set_spec_exp", cmd_set_spec_exp);
+  ojii::on("get_spec_raw", cmd_get_spec_raw);
   ojii::on("set_currents", cmd_set_currents);
   ojii::on("set_gains",    cmd_set_gains);
   ojii::on("get_currents", cmd_get_currents);

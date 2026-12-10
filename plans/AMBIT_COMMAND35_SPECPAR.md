@@ -16,13 +16,11 @@ optical stack, they are provisional, and they must not be mistaken for an ambit 
 §11 tracks what replaces them, and the `flags` calibration byte (§5a) exists to keep the
 distinction visible on the wire.
 
-**Status fact that shapes the whole plan: cmd 35 has never been released.** `git tag
---contains a1ff230` is empty, the commit is not an ancestor of `origin/main`, `git show
-v1.1.4:src/run_esp.cpp` has no `case 35`, and the Ambyte's `ambit_protocol.h` defines no
-opcode 35. No fielded device answers it and no shipped host asks for it. Its 32-byte payload
-is therefore **free to redefine**, which is why this plan rewrites cmd 35 in place instead of
-adding a cmd 36 alongside it. The only consumer that exists anywhere is one notebook in the
-Calibratron repo (§9).
+Cmd 35 shipped with the 80-byte format-1 payload in v1.2.0. v1.4.0 ships the same
+layout, and the Ambyte requests it from firmware 1.2 onward. The 32-byte prototype
+predated v1.2.0 and was never released. That allowed the original rewrite to keep
+opcode 35. Configurable exposure keeps the released reply layout and uses the existing
+request bytes (§5).
 
 ---
 
@@ -149,18 +147,17 @@ return calc_par * PAR_OFFSET;                          // PAR_OFFSET = 4
 
 ### Cmd 35 is already the right acquisition command
 
-[run_esp.cpp:270](src/run_esp.cpp) returns 32 bytes: `format`, `atime`, `gain_low`,
-`gain_high`, `astep`, `flags` (bit0 = full scale hit), `raw[10]`, `par`. Everything a host
-needs for tier 1 is already on the wire. Its `par` field is still the legacy path, hence
-the TODO at [run_esp.cpp:296](src/run_esp.cpp).
+The 32-byte prototype returned `format`, `atime`, `gain_low`, `gain_high`, `astep`,
+`flags` (bit0 = full scale hit), `raw[10]` and the legacy `par`. It already carried
+the inputs for tier 1. The released command uses the format in §5.
 
-Two defects in what it currently promises, both fixed by this plan:
+The rewrite fixed two issues in the prototype.
 
 - The prescribed normalisation `raw / (gain × (atime+1) × (astep+1))` omits the tick
   entirely **and treats the gain byte as a multiplier**. It is an `as7341_gain_t`
   *ordinal* (n → 0.5·2ⁿ): ordinal 0 is 0.5×, so using it literally divides by **zero**;
-  ordinals 3, 4, 10 mean 4×, 8×, 512×. Ordinal 2 = multiplier 2 is the enum's only fixed
-  point, which is why the formula appears to work at the pinned exposure.
+  ordinals 3, 4, 10 mean 4×, 8×, 512×. Ordinals 1 and 2 equal their multipliers, so a
+  test at 1× or at the default 2× would miss this error.
 - The payload comment attributes Clear and NIR to the `gain_low` bank. They come from the
   **high** bank — see §8.
 
@@ -172,11 +169,11 @@ Recorded here so the implementation does not relitigate them.
 
 | # | decision | rationale |
 |---|---|---|
-| 1 | **Rewrite cmd 35; do not add cmd 36.** | 35 is unreleased and unconsumed; a second near-identical opcode would be permanent duplication bought with nothing. |
+| 1 | **Reuse cmd 35.** | The 32-byte prototype had no released host contract. The 80-byte layout shipped in v1.2.0. |
 | 2 | **The five calibration vectors live *outside* `ambit_calibration_info_t`**, in their own NVS-backed struct with its own byte-explicit read-back. | That struct is blitted raw onto the wire by cmd 33/1 at its full `sizeof` ([run_esp.cpp:231](src/run_esp.cpp#L231)) and is mirrored field-for-field in the Ambyte's `ambit_protocol.h` under an explicit "MUST match ambit-1 nvs1.h — omitting it desyncs the framed read" warning. See §6 for why appending is worse than a clean break. |
 | 3 | **Integration time in milliseconds**, tick `2.78e-3`. | The ams constants (dark offsets, reconstruction matrix) are published in ms. Anchor: ATIME 99 / ASTEP 499 → **139 ms**. |
-| 4 | **The tier math lives only in the cmd 35 handler.** cmd 31, text `get_par`/`PAR`, and JSON `par`/`par_raw` keep the legacy path untouched. | Cmd 31 is frozen against a shipped Ambyte. Cmd 35 is the future primary spectral command and will supersede the rest once hardware-validated; until then two definitions coexist deliberately, not accidentally. |
-| 5 | **The wire carries the gain *ordinal*; the firmware converts internally** via a `gain_multiplier()` helper in `spec_meas`, applied per bank. | The ordinal is compact, already documented as `as7341_gain_t 0-10`, and the host already derives a multiplier (the Calibratron CSV has a `gain_x` column). The helper goes in `spec_meas`, not the vendored Adafruit driver. |
+| 4 | **Cmd 35 and `get_spec_raw` use the three-tier chain.** Cmd 31 and text/JSON `get_par` and `PAR` use the legacy chain. | Cmd 31's weights and `spec_coef` were fitted at the fixed 2× / 99 / 499 exposure and ship on the Ambyte. |
+| 5 | **The wire carries the gain ordinal.** `as7341_gain_multiplier()` converts it per bank. | The ordinal is the `as7341_gain_t` value 0–10. The Calibratron also derives a multiplier for its `gain_x` column. |
 | 6 | **Per-channel saturation and clip masks**, plus board-level status bits. | A payload that divides, offset-corrects and weights must say *which* channels are trustworthy. §5 has the layout. |
 | 7 | **`spec_coef` is untouched and is not applied to the new `par`.** | Cmd 31 and deployed devices depend on it. `par_slope` is its successor, not a rename — a scalar on integer-weighted raw counts is a different quantity. |
 | 8 | **`spec_sens` and `par_weight` ship seeded from the miniPar campaign; `par_slope`/`par_intercept` stay identity.** (Revised 2026-08-17 — these were originally 1.0 / 0.0.) | An all-zero weight vector makes PAR identically zero, which is less useful than a fit from another unit of the same sensor. Tier 3 is per-optics and is not seeded. The seeds are miniPar's optical stack and are not an ambit calibration — §7. |
@@ -186,8 +183,16 @@ Recorded here so the implementation does not relitigate them.
 
 ## 5. The rewritten cmd 35 payload
 
-Request unchanged: standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`, remaining seven
-bytes unused. Response becomes `0xA1` + **80 B** + `0xF0`.
+Request: standard `0xA0` + 8-byte frame with `cmd_arr[0] = 35`. Response becomes `0xA1` +
+**80 B** + `0xF0`.
+
+*Amended 2026-12-01 (configurable exposure).* The seven request bytes after the opcode now
+carry an optional one-shot exposure: `cmd[1]` mode (0 = configured exposure, 1 = one-shot),
+`cmd[2]` gain ordinal, `cmd[3]` ATIME, `cmd[4..5]` ASTEP little-endian, `cmd[6..7]` reserved.
+Mode 0 ignores bytes 2–7. The Ambyte and Calibratron send all seven bytes as zero. In mode
+1, the reserved bytes must be zero and the exposure must be in range. An unknown mode or
+invalid mode-1 request uses the configured exposure and sets `flags` bit4. `set_spec_exp`
+saves the configured exposure in NVS. See [the exposure bounds](HW_CONFORMANCE.md#6-reference--get_spec_raw-cmd-35-payload-layout).
 
 Byte-explicit and naturally aligned (u16 on even offsets, f32 on multiples of 4), so it is
 padding-free without `__attribute__((packed))` and without inheriting the ESP32-default-
@@ -204,8 +209,9 @@ alignment coupling that froze the cmd 33 structs at 140/48/248. All fields littl
                           bit0 = any channel at digital full scale   (== sat_mask  != 0)
                           bit1 = any channel clipped at its dark offset (== clip_mask != 0)
                           bit2 = analog saturation reported by the AS7341 (ASAT, STATUS2)
-                          bit3 = acquisition fault (I2C read failed or sensor absent)
-                          bits 4-7 reserved, sent as 0
+                          bit3 = sensor setup or I2C failure or acquisition timeout
+                          bit4 = requested one-shot exposure refused (2026-12-01)
+                          bits 5-7 reserved, sent as 0
                         high byte = calibration, 1 means confirmed:
                           bit8 = par_weight is an ambit fleet fit (0 = borrowed seed)
                           bit9 = tier-3 slope/intercept stored for this device
@@ -219,8 +225,7 @@ alignment coupling that froze the cmd 33 structs at 140/48/248. All fields littl
 80  end
 ```
 
-**`format` stays 1.** No host has ever observed the 32-byte form, so value 1 is not burned;
-bumping to 2 would permanently reserve a number for a layout that never existed.
+**`format` stays 1.** The reply uses the same 80-byte layout as v1.2.0 and v1.4.0.
 
 Computation, in this order:
 
@@ -696,13 +701,13 @@ reported):
 Leave [spec_meas.cpp:189-192](src/src/as7341/spec_meas.cpp) alone — it describes the
 *buffer*, where both halves genuinely do contain Clear and NIR, and it is accurate.
 
-Both gains are `AS7341_GAIN_2X` today, so getting this wrong is latent rather than visible —
-the payload carries both fields precisely because they may diverge.
+Both banks use the same gain today, selected by the configured exposure or by a one-shot.
+The two fields allow each bank to report its gain if autoranging is added.
 
 **The gain byte is an ordinal, not a multiplier.** `as7341_gain_t` n → 0.5·2ⁿ. Ordinal 0 is
 0.5×, so dividing by the raw byte is a division by zero; ordinals 3/4/10 are 4×/8×/512×.
-Ordinal 2 = 2× is the enum's only fixed point, which is exactly the pinned value — so a bug
-here is invisible in every test at the current exposure.
+Ordinals 1 and 2 equal the multipliers 1× and 2×. Include another gain when testing the
+conversion.
 
 **Use the ms tick (`2.78e-3`), not seconds.** Three conventions are in circulation:
 AN000633 / the workbook / ambit's own `toBasicCounts()` use **ms**; miniPar's *firmware*
@@ -760,35 +765,20 @@ on the same data — worth knowing as the signature to look for if a future impo
 - Bound `delayForData(0)`, which waits forever. This was previously filed as an unrelated
   out-of-scope observation; it is in scope now that cmd 35 is the primary spectral command.
 
-**[plans/HW_CONFORMANCE.md](plans/HW_CONFORMANCE.md)** — AGENTS.md makes it the regression
-gate for any change to `run_esp.cpp`, so it must be rewritten *and re-run*:
+**Hardware conformance.** Test A for configurable exposure compares cmd 31 framing
+and all-zero cmd 35 requests and deterministic reply fields against v1.4.0. Test B
+recomputes `chan[]`, `par_tier2` and `par` from `raw[]` and cmd 33/4, exercises saturation
+and clipping, and checks configuration, one-shots and fault replies. The historical
+prototype comparison and subsequent bench results are in [the conformance log](HW_CONFORMANCE.md#7-re-verification-log-changes-that-require-re-running-this-gate).
 
-- `:70` Test A framing row: 32 B → 80 B.
-- `:111-128` Test B checklist: the `format == 1` / `32 B` / `raw[i] <= 50000` assertions,
-  plus **`cmd 35's par equals cmd 31's par`, which stops being true** — replace with
-  per-tier checks (`par_tier2` reproducible from `raw[]` + the read-back vectors) and
-  `sat_mask`/`clip_mask` coverage.
-- `:167-199` the whole §6 reference layout, including the wrong `gain_low` bank description
-  at `:181` and the `>= 1.2.0` gating text at `:196-199`.
-- A new §7 log row. Note the existing v1.2.0 row is still `☐ pending HW` — **cmd 35 has
-  never been hardware-verified at all**, so this is a first verification, not a
-  re-verification, and there is no passing baseline to preserve. The load-bearing part of
-  Test A here is that cmd 31 stays byte-identical.
+**Calibratron notebook.** `Calibratron/multi_ambit_lr1b_capture.ipynb` is in the separate
+Calibratron repo. For format 1, read 80 bytes, with `<10f` at offset 32 for
+`chan[]`, `<f` at offset 72 for `par`, and `<f` at offset 76 for `par_tier2`. Inspect
+`sat_mask` and `clip_mask` before using the fitted values.
 
-**`Calibratron/multi_ambit_lr1b_capture.ipynb`** (different repo) — the only consumer of
-cmd 35 that exists, and the acceptance harness for this feature, so the firmware change is
-untestable until it is updated: `RESP_SPEC_RAW_SIZE` 32 → 80, new `<10f`@32 `chan[]`,
-`<f`@72 `par`, `<f`@76 `par_tier2`, and `sat_mask`/`clip_mask` in its saturation reporting.
-It is also the harness that produced [data/multi_ambit_spec_lr1b.csv](data/multi_ambit_spec_lr1b.csv).
-
-**Version gating.** Both the cmd 35 comment and HW_CONFORMANCE tell hosts to gate on
-cmd 33/2 reporting `major.minor >= 1.2`, but no 1.2.0 exists and a build of this branch
-reports **1.1.4** — `tools/version.py` keeps the leading `X.Y.Z` of `git describe`, so every
-dev build reports the tag it descends from. The real consumer already abandoned version
-gating for exactly this reason and probes the opcode instead. Restate the gate against
-whatever version actually ships. Note also that `release.yml` is hard-pinned to
-`EXPECTED_VERSION: 1.1.4` with four `vars.AMBIT_V114_*` repository variables asserted by
-`test`, so cutting 1.2.0 needs a reviewed release-process change.
+**Version gating.** The Ambyte enables cmd 35 when cmd 33/2 reports firmware 1.2 or
+newer. `tools/version.py` takes the numeric version from `git describe` on development
+builds, so record the actual image when testing exposure support.
 
 **[plans/MERGE_PLAN.md](plans/MERGE_PLAN.md)** — its frozen-element table has no row for
 cmd 35 and its command-ID list at `:146` is already stale against `ambit_protocol.h`
@@ -802,14 +792,18 @@ structural changes.
 - **Do not put the 1 nm reconstruction matrix in firmware.** It is 721 × 10 floats
   (~29 kB flash) and a full spectrum is 2.9 kB per reading. The 10 corrected channels in
   `chan[]` are sufficient; the reconstruction is a fixed linear map the host applies.
-- **Do not change cmd 31 or `spec_coef`.** Deployed devices cannot negotiate. Cmd 31 is in
-  the shipped Ambyte's `ambit_protocol.h`; the rewrite must leave it byte-identical.
-- **Do not change the pinned exposure in this work.** Cmd 35 dividing by the *reported*
-  exposure is what makes auto-ranging possible later; actually adding auto-ranging is
-  separate work. Consequence: `gain_low` and `gain_high` cannot differ today
-  (`dual_exposure(AS7341_GAIN_2X, AS7341_GAIN_2X, ...)`, and `dual_exposure` has no
-  prototype in the header), so the per-bank divisor cannot be exercised with unequal gains
-  on hardware. Get the mapping right by reading §8, not by testing.
+- **Preserve cmd 31's 24-byte reply and `spec_coef`.** Healthy reads keep the fixed
+  exposure and legacy weights. A failed acquisition returns ten zero words and zero
+  PAR in the same framing because the reply has no status field.
+- ~~**Do not change the pinned exposure in this work.**~~ *Superseded 2026-12-01.* The
+  exposure is now configurable (`set_spec_exp`, NVS, plus a per-reading one-shot in the cmd
+  35 request bytes), exactly as this item anticipated: cmd 35 already divided by the
+  *reported* exposure, so tier 1 absorbs it and no coefficient changed. cmd 31 and the
+  legacy `PAR`/`get_par` verbs still always measure at 2× / ATIME 99 / ASTEP 499. One gain
+  still programs both banks, so `gain_low` and `gain_high` remain equal on hardware; the
+  per-bank divisor is now exercised with unequal gains by the host test
+  (`test_spec_exposure_invariance` in `test/calibration/test_main.cpp`). Autoranging itself
+  is still separate work.
 - **Do not extend `ambit_calibration_info_t`.** See decision 2 and §6. The struct is not
   sacred — both repos are in development and a coordinated reflash is available — but an
   un-updated Ambyte handed a longer response reads its 140 bytes correctly and then *scans*

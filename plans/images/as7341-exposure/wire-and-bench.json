@@ -1,0 +1,3191 @@
+{
+  "reference": {
+    "version": "1.4.0",
+    "sha256": "060b917f78a31fad1a99dfd91beb1e8ebb31774f13a3f580f7cd3bdb46132531"
+  },
+  "candidate": {
+    "repository": "Jan-IngenHousz-Institute/ambit",
+    "pr": 13,
+    "run": 48580854307,
+    "head_sha": "672310d22ce09a14a2f5256fdae2322a247576e4",
+    "app_file": "ambit-fw-v1.5.0.bin",
+    "sha256": "5aa4e498a002cb142d0d2e66f435004c4ec32dbc10fe789c92c287797e42f450",
+    "size": 564160,
+    "version": "1.5.0"
+  },
+  "capture": {
+    "gateway": "Ambyte 2.23.0",
+    "sensor": "AD81",
+    "channel": 2,
+    "reference_utc": "2026-12-10T17:57:05Z",
+    "candidate_utc": "2026-12-10T18:08:16Z",
+    "ram_image_sha256": "b14413d344d139d1d1bef3095b4deac07a843ea7d9631fc9f6053c0074b42774",
+    "method": "The v2.23.0 Ambyte UART driver ran on the S3 from RAM. Bytes are recorded at its FFC UART read/write calls.",
+    "gateway_driver_source": {
+      "commit": "4e39dfaf2df52f0f6292de06e4f9b35aee18af9f",
+      "tag": "v2.23.0",
+      "files": {
+        "components/uart_sensors/uart_sensors.c": "b8fcdf0ab242f4162cf5b24fd148f5a088985bbc3479ec306c4efb0f2bcd6add",
+        "components/uart_stream/uart_stream_support.c": "c02501fd317872e3272415a7d09aaebe74848839e3b6bf3d51f1c94e7a62e2d4",
+        "components/uart_stream/include/uart_stream_support.h": "f42c867637d18e38cd269e4d62f00603049e02c19d84f7414e49de4014993be3"
+      }
+    }
+  },
+  "wire": {
+    "gains": {
+      "request": "01 03 03 03 03 03 03 00",
+      "fixed": {
+        "framing": "a1"
+      },
+      "reference_us": 5045,
+      "candidate_us": 5025,
+      "identical_payload": true
+    },
+    "currents": {
+      "request": "02 02 02 02 00 00 00 00",
+      "fixed": {
+        "framing": "a1"
+      },
+      "reference_us": 10028,
+      "candidate_us": 10020,
+      "identical_payload": true
+    },
+    "config": {
+      "request": "0a 00 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1"
+      },
+      "reference_us": 14000,
+      "candidate_us": 14608,
+      "identical_payload": true
+    },
+    "run": {
+      "request": "15 01 00 00 00 00 00 00 01 01 00 04 00 32 00 01",
+      "fixed": {
+        "headers": [
+          "d49600000102016e",
+          "d496010004020071",
+          "d496020004020072",
+          "d496030004020073",
+          "d496040004020074",
+          "d496050004020075",
+          "d496060004020076",
+          "d496070002040077",
+          "d496080001040077",
+          "d49609000404007b"
+        ],
+        "host_ack": "d2c8b4c8b4c8b4c8b4c8b4c8b4c8b4c8b4c8b4c8b4"
+      },
+      "reference_us": 294330,
+      "candidate_us": 254274,
+      "identical_payload": null
+    },
+    "mpf": {
+      "request": "14 01 48 00 01 00 00 00",
+      "fixed": {
+        "headers": [
+          "d49600000102016e",
+          "d4960100c8020035",
+          "d4960200c8020036",
+          "d4960300c8020037",
+          "d4960400c8020038",
+          "d4960500c8020039",
+          "d4960600c802003a",
+          "d496070002040077"
+        ],
+        "host_ack": "d2c8b4c8b4c8b4c8b4c8b4c8b4c8b4c8b4"
+      },
+      "reference_us": 503266,
+      "candidate_us": 524260,
+      "identical_payload": null
+    },
+    "spec": {
+      "request": "1f 00 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 24
+      },
+      "reference_us": 322786,
+      "candidate_us": 318700,
+      "identical_payload": true,
+      "reference_framed_hex": "a1 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0",
+      "candidate_framed_hex": "a1 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0"
+    },
+    "temp": {
+      "request": "20 00 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 4
+      },
+      "reference_us": 31982,
+      "candidate_us": 32089,
+      "identical_payload": true
+    },
+    "cal": {
+      "request": "21 01 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 140
+      },
+      "reference_us": 22246,
+      "candidate_us": 22228,
+      "identical_payload": true,
+      "reference_sha256": "92a408d89f9a9b4ba89cb499881b35f18e9fca1ad4a811b4ff8cc119cc76efb2",
+      "candidate_sha256": "92a408d89f9a9b4ba89cb499881b35f18e9fca1ad4a811b4ff8cc119cc76efb2"
+    },
+    "fw": {
+      "request": "21 02 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 48,
+        "rev_and_reserved": "000000000000000000000000"
+      },
+      "reference_us": 14278,
+      "candidate_us": 14277,
+      "identical_payload": false
+    },
+    "metadata": {
+      "request": "21 03 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 248
+      },
+      "reference_us": 31610,
+      "candidate_us": 31600,
+      "identical_payload": true,
+      "reference_sha256": "d3b93dc1100eceac025f1eebd97d031309bdf7dc4bfae4c7170cc8c4dc684a63",
+      "candidate_sha256": "d3b93dc1100eceac025f1eebd97d031309bdf7dc4bfae4c7170cc8c4dc684a63"
+    },
+    "spec_cal": {
+      "request": "21 04 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 132
+      },
+      "reference_us": 21547,
+      "candidate_us": 21537,
+      "identical_payload": true,
+      "reference_sha256": "b108738f384cc444b653a78d8af145e44e6b751edc4f0e523ae6433b03be7049",
+      "candidate_sha256": "b108738f384cc444b653a78d8af145e44e6b751edc4f0e523ae6433b03be7049"
+    },
+    "temp_raw": {
+      "request": "22 00 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 14
+      },
+      "reference_us": 152956,
+      "candidate_us": 133074,
+      "identical_payload": false
+    },
+    "raw": {
+      "request": "23 00 00 00 00 00 00 00",
+      "fixed": {
+        "framing": "a1/f0",
+        "payload_bytes": 80,
+        "header": "01630202f301"
+      },
+      "reference_us": 328708,
+      "candidate_us": 324616,
+      "identical_payload": true,
+      "reference_framed_hex": "a1 01 63 02 02 f3 01 02 00 00 00 ff 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0",
+      "candidate_framed_hex": "a1 01 63 02 02 f3 01 02 00 00 00 ff 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0"
+    }
+  },
+  "cmd32_degrees_c": {
+    "fields": [
+      "leaf",
+      "chip"
+    ],
+    "reference": [
+      -0.1,
+      388.4
+    ],
+    "candidate": [
+      -0.1,
+      388.4
+    ]
+  },
+  "cmd34_raw_temperature": {
+    "reference": [
+      -1,
+      -1,
+      3884,
+      3,
+      0,
+      4152,
+      -540
+    ],
+    "candidate": [
+      -1,
+      -1,
+      3884,
+      3,
+      0,
+      4253,
+      -540
+    ]
+  },
+  "temperature_plausibility": {
+    "reference": false,
+    "candidate": false
+  },
+  "temperature_replay": {
+    "reference": {
+      "cmd34_raw_words": [
+        -1,
+        -1,
+        3884,
+        3,
+        0,
+        4152,
+        -540
+      ],
+      "ambient_register_words": [
+        3,
+        0
+      ],
+      "derived_chip_c": 388.4721,
+      "wire_chip_c": 388.4
+    },
+    "candidate": {
+      "cmd34_raw_words": [
+        -1,
+        -1,
+        3884,
+        3,
+        0,
+        4253,
+        -540
+      ],
+      "ambient_register_words": [
+        3,
+        0
+      ],
+      "derived_chip_c": 388.4721,
+      "wire_chip_c": 388.4
+    }
+  },
+  "temperature_diagnostics": {
+    "0": {
+      "eeprom_version_word": "8405",
+      "boot_state": "STATE attempts:1 bus_errors:0",
+      "cmd34_words": [
+        4023,
+        4023,
+        3883,
+        22558,
+        3,
+        3492,
+        -85
+      ],
+      "text_temp": [
+        "402.0740\t388.3449\t402.0740"
+      ]
+    },
+    "2": {
+      "eeprom_version_word": "8405",
+      "boot_state": "STATE attempts:1 bus_errors:0",
+      "cmd34_words": [
+        -1,
+        -1,
+        3884,
+        3,
+        0,
+        4272,
+        -540
+      ],
+      "text_temp": [
+        "nan\t388.4721\tnan"
+      ]
+    }
+  },
+  "text_setter": {
+    "uart_gap_ms": 30.0,
+    "split_after": "set_spec_exp,4,99,49",
+    "after_gap": "9\r\nget_spec_exp\n",
+    "reply": [
+      "Spectral exposure saved and verified",
+      "spec_exp:4,99,499",
+      "tint_ms:139.000"
+    ],
+    "after_unterminated_setter": [
+      "spec_exp:2,99,499",
+      "tint_ms:139.000"
+    ]
+  },
+  "healthy_timing_ms": {
+    "minimum": 51.6,
+    "maximum": 2048.3,
+    "legacy_cmd31": 319.7
+  },
+  "fault_fixture": {
+    "app_sha256": "69c9db3b5afa1929d33c2cae3c53866e466d289f7686317a18b947cc6ae43bf4",
+    "source": "672310d22ce09a14a2f5256fdae2322a247576e4",
+    "method": "High-bank ADC start suppressed at gain ordinal 2. High-bank STATUS2 read redirected to I2C address 0x3e at ordinal 6. Other gains use the normal read.",
+    "results": {
+      "get_spec_raw,2,99,3599": {
+        "request": "get_spec_raw,2,99,3599",
+        "gateway_seconds": 3.167,
+        "reply": {
+          "atime": 99,
+          "astep": 3599,
+          "gain_low": 2,
+          "gain_high": 2,
+          "flags": 10,
+          "sat_mask": 0,
+          "clip_mask": 1023,
+          "raw": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "chan": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "par": 0,
+          "par_tier2": 0
+        }
+      },
+      "get_spec_raw,6,99,499": {
+        "request": "get_spec_raw,6,99,499",
+        "gateway_seconds": 0.316,
+        "reply": {
+          "atime": 99,
+          "astep": 499,
+          "gain_low": 6,
+          "gain_high": 6,
+          "flags": 10,
+          "sat_mask": 0,
+          "clip_mask": 1023,
+          "raw": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "chan": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "par": 0,
+          "par_tier2": 0
+        }
+      },
+      "get_spec_raw,4,99,499": {
+        "request": "get_spec_raw,4,99,499",
+        "gateway_seconds": 0.464,
+        "reply": {
+          "atime": 99,
+          "astep": 499,
+          "gain_low": 4,
+          "gain_high": 4,
+          "flags": 2,
+          "sat_mask": 0,
+          "clip_mask": 1023,
+          "raw": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "chan": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "par": 0,
+          "par_tier2": 0
+        }
+      },
+      "default": {
+        "header": [
+          99,
+          499,
+          2,
+          2
+        ],
+        "flags": 10,
+        "raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "legacy": {
+        "words": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "par": 0.0
+      }
+    }
+  },
+  "calibration_inventory_after_restore": {
+    "AD89": {
+      "channel": "uart_0",
+      "firmware": "1.5.0",
+      "cal_version": "1511e484"
+    },
+    "AD81": {
+      "channel": "uart_2",
+      "firmware": "1.5.0",
+      "cal_version": "c96cda1b"
+    }
+  },
+  "stock_gateway_after_ota": {
+    "AD89": {
+      "ch": 0,
+      "spectral": {
+        "header": [
+          99,
+          499,
+          2,
+          2
+        ],
+        "flags": 2,
+        "raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "legacy": {
+        "words": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "par": 0.0
+      },
+      "temperatures": [
+        401.7,
+        388.3
+      ],
+      "restored_default_blob_after_upgrade_check": true
+    },
+    "AD81": {
+      "ch": 2,
+      "spectral": {
+        "header": [
+          99,
+          499,
+          2,
+          2
+        ],
+        "flags": 2,
+        "raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "legacy": {
+        "words": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "par": 0.0
+      },
+      "temperatures": [
+        -0.1,
+        388.4
+      ]
+    }
+  },
+  "pre_cap_upgrade": {
+    "board": "AD89",
+    "channel": 0,
+    "source": "76adee16e4f88c79a2b7308806dd03f554831130",
+    "app_sha256": "20cd1f51c4eaae072b61cc6006650d69a91e98f6abc7bb55c11378d2da18f407",
+    "console": {
+      "hello": "ch0 (39 bytes): NEW AD89 Ready FW:1.5.0-precap.76adee1",
+      "saved": "ch0 (36 bytes): Spectral exposure saved and verified",
+      "stored": "ch0 (17 bytes): spec_exp:6,99,499",
+      "mode0_header": "  exposure: atime=99 astep=499 tint=139.000 ms gain_low=6 (x32.0) gain_high=6 (x32.0)"
+    }
+  },
+  "optical_brackets": {
+    "0": [
+      {
+        "setting": [
+          2,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          0,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          1,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          3,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          4,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          19,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          99,
+          1799
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          99,
+          3599
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          5,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          6,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          7,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          3
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          8,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          2,
+          3,
+          1,
+          6,
+          1,
+          0,
+          9
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          9,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          4,
+          4,
+          3,
+          11,
+          2,
+          0,
+          16
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          10,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          1,
+          8,
+          9,
+          7,
+          24,
+          4,
+          0,
+          32
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      }
+    ],
+    "2": [
+      {
+        "setting": [
+          2,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          0,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          1,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          3,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          4,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          19,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          99,
+          1799
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          2,
+          99,
+          3599
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          5,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          6,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          7,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          8,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          9,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      },
+      {
+        "setting": [
+          10,
+          99,
+          499
+        ],
+        "reference_before_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sample_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          4
+        ],
+        "reference_after_raw": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "before_par": 0.0,
+        "sample_par": 0.0,
+        "after_par": 0.0,
+        "sat_mask": 0,
+        "clip_mask": 1023,
+        "channel_ratios_for_unclipped_counts_at_least_200": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "par_ratio_for_unclipped_bracket": null
+      }
+    ]
+  },
+  "onboard_light_control": {
+    "0": [
+      {
+        "actinic_ma": 4,
+        "off_before": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              1,
+              7,
+              9,
+              6,
+              24,
+              3,
+              0,
+              31
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "on": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              1,
+              7,
+              9,
+              21,
+              59,
+              3,
+              0,
+              55
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "off_after": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              1,
+              8,
+              9,
+              6,
+              23,
+              3,
+              0,
+              32
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ]
+      },
+      {
+        "actinic_ma": 16,
+        "off_before": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              1,
+              2,
+              8,
+              8,
+              6,
+              24,
+              4,
+              0,
+              32
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "on": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 959,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              3,
+              0,
+              0,
+              2
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0.045544,
+              0,
+              0,
+              0
+            ],
+            "par": 0.048223,
+            "par_tier2": 0.048223
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 959,
+            "raw": [
+              0,
+              2,
+              4,
+              11,
+              11,
+              86,
+              201,
+              12,
+              6,
+              151
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0.051703,
+              0,
+              0,
+              0
+            ],
+            "par": 0.054744,
+            "par_tier2": 0.054744
+          }
+        ],
+        "off_after": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              1,
+              2,
+              8,
+              8,
+              6,
+              24,
+              4,
+              0,
+              32
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ]
+      }
+    ],
+    "2": [
+      {
+        "actinic_ma": 4,
+        "off_before": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              2,
+              0,
+              0,
+              4
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "on": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              1
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              22,
+              50,
+              0,
+              0,
+              35
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "off_after": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              3,
+              0,
+              0,
+              4
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ]
+      },
+      {
+        "actinic_ma": 16,
+        "off_before": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              2,
+              0,
+              0,
+              4
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ],
+        "on": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 959,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              2,
+              4,
+              0,
+              0,
+              2
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0.089345,
+              0,
+              0,
+              0
+            ],
+            "par": 0.0946,
+            "par_tier2": 0.0946
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 959,
+            "raw": [
+              0,
+              0,
+              3,
+              4,
+              4,
+              112,
+              230,
+              12,
+              3,
+              150
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0.071551,
+              0,
+              0,
+              0
+            ],
+            "par": 0.075759,
+            "par_tier2": 0.075759
+          }
+        ],
+        "off_after": [
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 4,
+            "gain_high": 4,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          },
+          {
+            "atime": 99,
+            "astep": 499,
+            "gain_low": 10,
+            "gain_high": 10,
+            "flags": 2,
+            "sat_mask": 0,
+            "clip_mask": 1023,
+            "raw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              2,
+              0,
+              0,
+              5
+            ],
+            "chan": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "par": 0,
+            "par_tier2": 0
+          }
+        ]
+      }
+    ]
+  }
+}
