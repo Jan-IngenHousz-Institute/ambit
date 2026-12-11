@@ -1296,28 +1296,48 @@ def dark(run, name="leaf"):
 
 
 def lockin(run, f, y=None, harmonics=(1, 2, 3), zoh=True, trend=True):
-    """Fit at f·h over the largest whole number of periods -> {h: gain_rel, phase_deg, Y, A, periods}."""
+    """Fit at f·h over the largest whole number of periods -> {h: gain_rel, phase_deg, Y, A, periods}.
+    Only harmonics below half the sampling rate are fitted (one at or above it is an alias of a lower
+    one, or at fs/2 has no sine part: no phase); the others come back as NaN. f itself must be below."""
     y = run.F if y is None else np.asarray(y, dtype=float)
     spp = run.fs / f
+    if spp <= 2 + 1e-9:
+        raise ValueError(f"{f:g} Hz is at or above half the sampling rate ({run.fs / 2:g} Hz): no phase there")
     n_use = int(round(np.floor(len(y) / spp + 1e-9) * spp))
     if n_use < spp - 1e-6:          # spp = fs / f carries rounding (330.00000000000006 for 330)
         raise ValueError("record shorter than one period")
     t = run.t[:n_use]
-    fh = [h * f for h in harmonics]
-    A, a0 = ls_phasors(t, run.act[:n_use], fh, trend=False)      # the carrier has no drift
+    fit = [h for h in harmonics if h * f < run.fs / 2 * (1 - 1e-9)]
+    fh = [h * f for h in fit]
+    # the light gets the same fit as the response (drift term too): over a few periods that term
+    # takes a little of the fundamental, the same share from both, so an instantaneous channel
+    # (the leaf) still reads gain 1, phase 0 (fitted without it, 0.991 and +0.7° at 3 periods)
+    A, a0 = ls_phasors(t, run.act[:n_use], fh, trend=trend)
     Y, y0 = ls_phasors(t, y[:n_use], fh, trend=trend)
     A = np.array([_light(Ai, fi, run, zoh) for Ai, fi in zip(A, fh)])
     out = {}
-    for i, h in enumerate(harmonics):
+    for h in harmonics:
+        if h not in fit:
+            out[h] = {"gain_rel": float("nan"), "phase_deg": float("nan"), "Y": complex("nan"),
+                      "A": complex("nan"), "periods": n_use / spp}
+            continue
+        i = fit.index(h)
         out[h] = {"gain_rel": (abs(Y[i]) / y0) / (abs(A[0]) / a0),
                   "phase_deg": float(_wrap(np.degrees(np.angle(Y[i]) - h * np.angle(A[0])))),
                   "Y": Y[i], "A": A[i], "periods": n_use / spp}
     return out
 
 
+def _harm(h, d):
+    """One harmonic of a lockin() result as text ("n/a" above half the sampling rate)."""
+    if np.isnan(d["gain_rel"]):
+        return f"h{h} n/a (≥ fs/2)"
+    return f"h{h} {d['gain_rel']:.4f} @ {d['phase_deg']:+7.1f}°"
+
+
 def tf_multisine(run, freqs, y=None, zoh=True, trend=True):
     y = run.F if y is None else np.asarray(y, dtype=float)
-    A, a0 = ls_phasors(run.t, run.act, freqs, trend=False)
+    A, a0 = ls_phasors(run.t, run.act, freqs, trend=trend)       # the same fit for both (lockin)
     Y, y0 = ls_phasors(run.t, y, freqs, trend=trend)
     A = np.array([_light(Ai, fi, run, zoh) for Ai, fi in zip(A, freqs)])
     return np.asarray(freqs), (Y / y0) / (A / a0)
@@ -1327,9 +1347,13 @@ def tf_chirp(run, f_lo, f_hi, y=None, zoh=True, n_log=24):
     y = run.F if y is None else np.asarray(y, dtype=float)
     a = run.act
     k = np.arange(len(y))
-    y_mean = y.mean()
-    y = y - np.polyval(np.polyfit(k, y, 1), k)               # drift out before the FFT
-    A = np.fft.rfft(a - a.mean()) / a.mean()
+    y_mean, a_mean = y.mean(), a.mean()
+    # the same straight line out of both before the FFT: the response's drift goes, and the slope a
+    # sweep's own table has stays out of both alike (taken out of the response only, it went into
+    # the lowest bins: an instantaneous channel read 0.81–1.22 there instead of 1)
+    a = a - np.polyval(np.polyfit(k, a, 1), k)
+    y = y - np.polyval(np.polyfit(k, y, 1), k)
+    A = np.fft.rfft(a) / a_mean
     Y = np.fft.rfft(y) / y_mean
     f = np.fft.rfftfreq(len(a), run.T)
     A = _light(A, f, run, zoh)
@@ -1380,7 +1404,7 @@ def print_lockin(run, f, harmonics=(1, 2, 3)):
     for label, y, zoh in (("F", run.F, True), ("s630", run.s630, True), ("r630", run.r630, True),
                           ("leaf (dark)", dark(run, "leaf"), False)):
         li = lockin(run, f, y, harmonics, zoh)
-        cells = "   ".join(f"h{h}: {d['gain_rel']:.4f} @ {d['phase_deg']:+7.2f}°" for h, d in li.items())
+        cells = "   ".join(_harm(h, d) for h, d in li.items())
         print(f"  {label:12s} {cells}")
 
 
@@ -1604,7 +1628,7 @@ STREAM_SLEEP_US = 500           # PAM.cpp kFmodReadySleepUs − kFmodReadyWfiUs
 F_TOL = 1e-3                    # a played frequency may move this much onto the whole-µs grid ...
 EXACT_COST = 1.15               # ... but an exact one is taken when it costs ≤ 15 % of the sampling rate
 DUTY_TOL = 0.005                # a pulse's duty may move this much (of a period) to whole samples
-MIN_SPP_TONE = 4                # samples per period of a multisine's top tone / a square chirp's top frequency
+MIN_SPP_TONE = 4                # samples per period: a square or pulse, a multisine's top tone, a square chirp's top frequency
 MIN_CHIRP_CYCLES = 2            # an automatic chirp lasts long enough for this many cycles of its lowest frequency
 LIVE_WINDOW_S = 2.0             # live view of a periodic wave: the running lock-in window
 CHIRP_BIN_LIGHT = 0.25          # a chirp is analysed where every log bin holds the sweep ≥ this share of the median bin's time
@@ -1927,8 +1951,10 @@ def plan_square(freq, offset_ma, amplitude_ma, repeat, duty=0.5, amb=None, farre
         return abs(duty * s - round(duty * s)) < 1e-9
 
     wave = "square" if duty == 0.5 else "pulse"
-    p = _plan_periodic(wave, freq, offset_ma, amplitude_ma, repeat, amb, farred, prefer, name, 2, ok, exact, loose,
-                       duty=duty)
+    # ≥ 4 samples per period: at 2 a square is the Nyquist frequency, whose phase cannot be measured
+    # (the fit's sine part is all zeros), and a 50 % square needs an even count
+    p = _plan_periodic(wave, freq, offset_ma, amplitude_ma, repeat, amb, farred, prefer, name, MIN_SPP_TONE, ok,
+                       exact, loose, duty=duty)
     on = int(round(duty * p.spp))
     p.levels = np.array([p.hi] * on + [p.lo] * (p.spp - on))
     p.duty = on / p.spp
@@ -2011,7 +2037,7 @@ def plan_chirp(f_start, f_end, offset_ma, amplitude_ma, repeat, kind="log", shap
     lim = limits(amb, farred)
     f_bot, f_top = sorted((float(f_start), float(f_end)))
     min_spp = MIN_SPP_SINE if shape == "sine" else MIN_SPP_TONE
-    t_top = int(1e6 / (min_spp * f_top))
+    t_top = min(int(1e6 / (min_spp * f_top)), MAX_PERIOD_US)      # ≤ 60 s per sample (firmware)
 
     def fit_for(t_min, n_max):
         if n_max < 64 or t_top < t_min:
@@ -2033,15 +2059,22 @@ def plan_chirp(f_start, f_end, offset_ma, amplitude_ma, repeat, kind="log", shap
     N, T = best.spp, best.period_us
     levels, _ = chirp(f_start, f_end, T, N, lo, hi, kind=kind, shape=shape)
     if N * T / 1e6 * f_bot < MIN_CHIRP_CYCLES:
+        # the lowest start that fits: the top frequency's samples per period, or ≤ 60 s per sample
+        f_fit = max(f_top * min_spp, 1e6 / MAX_PERIOD_US) * MIN_CHIRP_CYCLES / MAX_SAMPLES
         notes.append(f"{N * T / 1e6:.3g} s is {N * T / 1e6 * f_bot:.2g} cycles' time at {f_bot:g} Hz: the "
-                     f"low end is poorly resolved; narrow the band (≤ {f_top / (MAX_SAMPLES / (min_spp * MIN_CHIRP_CYCLES)):.3g}"
-                     f"–{f_top:g} Hz fits {MIN_CHIRP_CYCLES} cycles) or chain sine plans")
+                     f"low end is poorly resolved; narrow the band ({f_fit:.3g}–{f_top:g} Hz fits "
+                     f"{MIN_CHIRP_CYCLES} cycles) or chain sine plans")
     if shape == "square":
         notes.append("a square chirp's edges fall on the sample grid: each period is ± one sample long")
-    return Plan(name or f"chirp_{kind}_{shape}", "chirp", levels, T, repeat, best.way, lo, hi, band=(f_start, f_end),
+    plan = Plan(name or f"chirp_{kind}_{shape}", "chirp", levels, T, repeat, best.way, lo, hi, band=(f_start, f_end),
                 kind=kind, shape=shape, farred=farred,
                 asked=dict(f_start=f_start, f_end=f_end, kind=kind, shape=shape, duration_s=duration_s,
                            offset_ma=offset_ma, amplitude_ma=amplitude_ma, repeat=repeat), ways=ws, notes=notes)
+    a, b = plan.analysis_band
+    if a >= b:
+        raise ValueError(f"chirp {f_start:g}→{f_end:g} Hz: a sweep of {N * T / 1e6:.3g} s resolves nothing below "
+                         f"{a:.3g} Hz, the whole band is below that; start higher or chain sine plans")
+    return plan
 
 
 # ── stepped sweep ──────────────────────────────────────────────────────────────────────────
@@ -2061,7 +2094,7 @@ class SweepPlan:
         p0 = self.points[0]
         L = [f"stepped square sweep, {len(self.points)} frequencies, {100 * p0.asked['duty']:.3g} % on, "
              f"{p0.lo}→{p0.hi} mA: {self.settle} settle + {self.periods} analysed periods per point "
-             f"(one sweep ≈ {self.sweep_s:.0f} s of light; REPEAT {self.repeat or '0 = until ■'})",
+             f"(one sweep ≈ {(f'{self.sweep_s:.0f}' if self.sweep_s >= 10 else f'{self.sweep_s:.2g}')} s of light; REPEAT {self.repeat or '0 = until ■'})",
              f"  {'asked [Hz]':>10s} {'plays [Hz]':>12s} {'sampling':>11s} {'samples/per':>12s}  way"]
         for p in self.points:
             L.append(f"  {p.asked['freq']:10g} {p.f:12.7g} {p.fs:9.1f} Hz {p.spp:12d}  {WAY_TEXT[p.way]}")
@@ -2262,7 +2295,8 @@ def _leaf_note(run, lo, hi):
     """The leaf dark channel is the light check only when it sees the light well: with nothing in
     front of the head it gets a few counts (AmbitV003, office: ≈ 7 counts over 0–254 mA, 2.4 counts
     noise per sample), its relative gain divides by that small level and swings with any baseline
-    drift (a sweep point read 0.46 ± 1.6 there; on the reference paper the check reads 0.995–1.000)."""
+    drift (a sweep point read 0.46 ± 1.6 there; on the reference paper two-level waves from 0 mA read
+    0.996–1.006, waves with many levels 0.94–0.98: FREQ_RESPONSE_BENCH.md §1d)."""
     a, y = run.act, run.col("leaf")
     if len(y) < 10 or np.ptp(a) <= 0:
         return
@@ -2315,7 +2349,7 @@ def analyse_periodic(rep, block_s=2.0, harmonics=(1, 2, 3), show=True):
             blocks[label] = (gb, phb)
         out["channels"][label] = {"gain": g, "gain_se": g_se, "phase_deg": ph, "phase_se": ph_se,
                                   **{f"h{h}": (li[h]["gain_rel"], li[h]["phase_deg"]) for h in harmonics if h != 1}}
-        harm = "   ".join(f"h{h} {li[h]['gain_rel']:.4f} @ {li[h]['phase_deg']:+7.1f}°" for h in harmonics if h != 1)
+        harm = "   ".join(_harm(h, li[h]) for h in harmonics if h != 1)
         print(f"  {label:12s} gain {g:.5f} ± {g_se:.5f}   phase {ph:+8.2f} ± {ph_se:.2f}°   {harm}")
     if nb >= 2:                     # block mid-times on the run's clock (a left-out repetition is a gap)
         t_blk = whole.t[np.minimum(((np.arange(nb) + 0.5) * ppb * rep.n).astype(int), len(whole.t) - 1)]

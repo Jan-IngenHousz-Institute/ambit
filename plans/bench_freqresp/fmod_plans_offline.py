@@ -31,7 +31,7 @@ for f in np.unique(np.round(np.logspace(-1.5, 2.3, 400), 4)):
             lv = p.levels
             on = int(np.sum(lv == p.hi))
             if len(lv) != p.spp or on != round(p.duty * p.spp) or abs(p.f / f - 1) > h.F_TOL or \
-                    abs(1e6 / (p.spp * p.period_us) - p.f) > 1e-9 * p.f or p.period_us < 900 or \
+                    abs(1e6 / (p.spp * p.period_us) - p.f) > 1e-9 * p.f or p.period_us < 900 or p.spp < h.MIN_SPP_TONE or \
                     (R and p.way == "store" and p.spp * R > h.MAX_SAMPLES) or (p.way == "store" and not R):
                 bad.append(("square", f, duty, R, p.spp, p.period_us, p.f, p.way))
             if abs(p.duty - duty) > h.DUTY_TOL and not any("plays as" in x for x in p.notes):
@@ -102,7 +102,8 @@ def fake(plan, count, g=0.02, phase_deg=-170.0, interrupted=False):
 
 
 plans = [h.plan_square(2, 0, 254, 60), h.plan_square(1, 10, 200, 0, duty=0.2), h.plan_sine(10, 0, 254, 300),
-         h.plan_multisine(0.5, 50, 0, 254, 15), h.plan_chirp(0.5, 50, 0, 254, 10, kind="log")]
+         h.plan_multisine(0.5, 50, 0, 254, 15), h.plan_chirp(0.5, 50, 0, 254, 10, kind="log"),
+         h.plan_chirp(0.5, 50, 0, 254, 3, kind="linear"), h.plan_chirp(0.5, 20, 0, 254, 3, kind="quadratic", shape="square")]
 for p in plans:
     count = max(3, p.repeat // 3) if p.repeat else 50
     rep = fake(p, count, interrupted=not p.repeat)
@@ -118,8 +119,10 @@ for p in plans:
     elif p.wave == "multisine":
         assert np.allclose(np.abs(res["H_leaf"]), 1, atol=0.01), np.abs(res["H_leaf"])
         print(f"  -> multisine: leaf |H| {np.abs(res['H_leaf']).min():.4f}–{np.abs(res['H_leaf']).max():.4f}")
-    else:
-        print(f"  -> chirp: {len(res['f'])} bins, leaf |H| median {np.median(np.abs(res['H_leaf'])):.3f}")
+    else:                                   # every bin, the lowest too (the table's own slope)
+        assert np.allclose(np.abs(res["H_leaf"]), 1, atol=0.01), np.abs(res["H_leaf"])
+        assert np.abs(np.angle(res["H_leaf"], deg=True)).max() < 0.5, np.angle(res["H_leaf"], deg=True)
+        print(f"  -> chirp: {len(res['f'])} bins, leaf |H| {np.abs(res['H_leaf']).min():.4f}–{np.abs(res['H_leaf']).max():.4f}")
 
 sp = h.plan_sweep([0.5, 1, 2, 5, 10, 20, 50, 100], 0, 254, repeat=2)
 print(sp)
@@ -175,4 +178,40 @@ for args, lo in (((0.5, 50, "log"), 0.75), ((0.5, 50, "linear"), 1.465), ((50, 0
                  ((0.5, 20, "quadratic"), 0.75)):
     b = h.plan_chirp(args[0], args[1], 0, 254, 10, kind=args[2]).analysis_band
     assert abs(b[0] - lo) < 0.01, (args, b)
+
+# ── 5. the edges: Nyquist, few periods ───────────────────────────────────────────────────────
+top = h.plan_square(1e6 / (4 * 900), 0, 254, 7)             # the highest square: 4 samples per period
+assert top.spp == 4, top
+try:
+    h.plan_square(1e6 / (3 * 900), 0, 254, 7)               # above it: nudged down onto ≥ 4 or refused
+except ValueError:
+    pass
+else:
+    assert h.plan_square(1e6 / (3 * 900), 0, 254, 7).spp >= 4
+rep = fake(top, 600)
+li = h.lockin(rep.run, top.f, h.dark(rep.run, "leaf"), (1, 2, 3), zoh=False)
+assert abs(li[1]["gain_rel"] - 1) < 1e-3 and abs(li[1]["phase_deg"]) < 0.05, li[1]
+assert np.isnan(li[2]["gain_rel"]) and np.isnan(li[3]["gain_rel"]), li    # 2f, 3f ≥ fs/2: not fitted
+try:
+    h.lockin(rep.run, 2 * top.f, h.dark(rep.run, "leaf"))      # f at fs/2: no phase there
+except ValueError:
+    pass
+else:
+    raise AssertionError("a lock-in at half the sampling rate must refuse")
+for f, periods in ((0.01, 3), (0.2, 3), (2, 3)):             # the light gets the response's drift term
+    p = h.plan_square(f, 0, 254, periods, duty=0.2)             # (the harmonics not fitted lean on it)
+    rep = fake(p, periods)
+    li = h.lockin(rep.run, p.f, h.dark(rep.run, "leaf"), (1,), zoh=False)[1]
+    assert abs(li["gain_rel"] - 1) < 2e-3 and abs(li["phase_deg"]) < 0.05, (f, li)
+for a in ((1e-5, 1e-3), (1e-4, 1e-2), (1e-3, 0.1)):         # the slowest chirps: ≤ 60 s per sample
+    p = h.plan_chirp(*a, 0, 254, 0)
+    b = p.analysis_band
+    assert h.MIN_PERIOD_US <= p.period_us <= h.MAX_PERIOD_US and p.n <= h.MAX_SAMPLES and b[0] < b[1], (a, p.period_us, b)
+try:
+    h.plan_chirp(1e-7, 1e-5, 0, 254, 0)                       # a band below what one table can resolve
+except ValueError:
+    pass
+else:
+    raise AssertionError("a chirp with nothing to analyse must refuse")
+print("edge checks passed")
 print("all offline checks passed")

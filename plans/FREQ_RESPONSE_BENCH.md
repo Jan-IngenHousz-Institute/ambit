@@ -11,6 +11,10 @@
 > frequency, the light's offset and amplitude (and the wave's own settings), and `plan_*()` picks
 > the table and sampling with whole samples per period, no gap between repetitions and the most
 > gain/phase information per second (§1c). Every waveform ran 5 minutes on AmbitV003 (§1c).
+> 2026-12-11, on the reference paper: every section 10 minutes and every waveform at its lowest and
+> highest frequency 5 minutes, all gapless (§1d: 165 Hz streamed, 277.8 Hz stored, down to 0.01 Hz);
+> fixed the chirp analysis's lowest bins, the lock-in's drift term, squares at Nyquist; the leaf check
+> showed the light (or the leaf channel) is not proportional to the LED current (§1d).
 >
 > Extension (2026-12-09): `frun` takes three optional trailing arguments — **repeats** (play the
 > table R times, 0 = until aborted), **output** (store / stream / average) and **far-red** — so a
@@ -281,7 +285,8 @@ Findings, fixed after the run:
 - the sine lost 89 of 200 961 rows; folding by row count misaligned everything after the burst
   (a spike in the mean-period r630, leaf 0.77): see **Lost rows** above;
 - the linear chirp's lowest bin (0.96 Hz, −125°, leaf 1.14 @ +6°) gets ≈ 10 % of the median
-  bin's light: a linear sweep hurries through its low end. `Plan.analysis_band` now starts where
+  bin's light: a linear sweep hurries through its low end (most of that error turned out to be the
+  analysis, fixed in §1d). `Plan.analysis_band` now starts where
   every log bin holds the sweep for ≥ 25 % of the median bin's time: 1.47 Hz for this chirp, log
   and quadratic chirps unchanged (0.75 Hz);
 - the sweep's leaf outliers at 5 and 100 Hz are not room light (leaf at 0 mA, 1 kHz: 0.08 counts
@@ -296,7 +301,113 @@ is 0.0006–0.017, the order of the reference paper's 0.003–0.008; outputs sav
 (0.85 in its lowest bin). The waves with many levels read a few % low where two-level waves read
 1: the light looks slightly sublinear in the LED current (the sine's second harmonic at 180° is
 compression), which a two-level wave cannot show. If so, F's gain from a sine, multisine or chirp
-carries the same factor (§5).
+carries the same factor: confirmed on the reference paper, §1d.
+
+## 1d. Ten minutes per waveform and the frequency limits, on the reference paper (2026-12-11)
+
+AmbitV003 on COM3, fluorescent reference paper in front of the head, office light, the firmware of
+b247f3b (built before that commit: it reports 1.4.0-4-g4ad5253-dirty). Three runs: every notebook section for 10 minutes (`fmod_notebook_soak.py <out> 605`, the
+notebook and helper of 8ac6e91, `REPEAT = 0`, each run stopped by a kernel interrupt; 4862 s); every
+waveform at its lowest and highest frequency for 5 minutes (`fmod_edges.py <out_dir> 305`; 3995 s;
+the three chirps played again for 921 s once their analysis was fixed); and a slow staircase of the
+light (`fmod_ledcurve.py`, 71 s). Every run streamed or stored **with no gap, `max_late` ≤ 8 µs,
+`guard_late` 0**, and stopped cleanly on the interrupt (light off, data kept).
+
+**Every notebook section, 10 minutes:**
+
+| Section | Played | Leaf check (gain @ phase) | F gain |
+|---|---|---|---|
+| square 2 Hz, 0→254 mA | 1208 periods, 604.4 s | 1.0015 ± 0.0001 @ −0.28°; h3 0.333 (1/3) | 0.0019 ± 0.0001 |
+| pulse 1 Hz, 20 % | 603 periods, 604.4 s; 97 samples lost in one USB burst: the one repetition it touched left out | 1.006 @ −0.17°; h2 0.814, h3 0.544 (0.809, 0.539) | 0.0006 |
+| sine 10 Hz | 6046 periods, 604.6 s | 0.980 @ −0.18°; h2 0.0185 @ −177° | 0.0007 |
+| multisine 0.5–49.5 Hz | 302 tables, 604.2 s | 0.945–0.960 @ −0.9…+0.8° | 0.0005–0.0037 |
+| log chirp 0.5→50 Hz, sine | 150 sweeps, 603.9 s | 0.96–0.98 from 4 Hz; 0.87, 1.06 in the lowest bins † | 0.0005–0.0026 |
+| linear chirp 0.5→50 Hz, sine | 150 sweeps, 603.9 s | 0.96–0.98 from 3.6 Hz; 0.87, 0.91 below † | 0.0006–0.0028 |
+| quadratic chirp 0.5→20 Hz, square | 150 sweeps, 603.9 s | 0.98–1.01 from 3.3 Hz; 0.82–1.23 below † | 0.0007–0.0036 |
+| stepped sweep 0.5–100 Hz | 17 sweeps (the 18th stopped, not used) | 0.996–0.997 (sd 0.002) @ −0.07…−0.35° | 0.0027–0.0054 (sd 0.0015) |
+
+† the chirp analysis, fixed below.
+
+**The lowest and highest frequency of every waveform, 5 minutes each** (0→254 mA; `REPEAT = 0`
+unless said; F's two light references compared where it matters):
+
+| Case | Plan | Played | Leaf check | F |
+|---|---|---|---|---|
+| square 0.01 Hz | stream 20 Hz, 1999 samples per period | 3 periods | 0.953 ± 0.004 @ +2.1° | 0.057 @ +89° |
+| square 165.0 Hz (highest gapless) | stream 660 Hz, 4 per period | 50 331 periods | 1.0012 @ +0.03°; h2, h3 n/a | 0.0008 |
+| pulse 0.01 Hz, 20 % | stream 20 Hz | 3 periods | 1.02 ± 0.05 @ +0.5°; h2 0.809, h3 0.533 | 0.022 @ +95° |
+| pulse 132.0 Hz, 20 % | stream 660 Hz, 5 per period (1 on) | 40 262 periods | 1.0056 @ −0.32°; h2 0.9996 (1) | 0.0007 |
+| sine 0.01 Hz | stream 20 Hz | 3 periods | 0.950 ± 0.006 @ +6.4° | 0.056 @ +89° |
+| sine 82.5 Hz | stream 660 Hz, 8 per period | 25 165 periods | 0.953 @ +0.04° | 0.0011 |
+| multisine 0.01–3.99 Hz | stream 20 Hz, 1999-sample table | 3 tables | 0.91 @ +4.2° (0.01 Hz) … 0.98 (≥ 0.15 Hz) | 0.056 @ +86° (0.01 Hz) falling as 1/f to 0.002 |
+| multisine 1–163 Hz | stream 660 Hz, 660-sample table | 304 tables | 0.944–0.962 @ −0.3…+0.3° | 0.0007–0.0039 |
+| log chirp 0.02→2 Hz, sine (100 s) | stream 20 Hz | 3 sweeps | 0.955–0.99 @ +4.4° (0.04 Hz) … −0.2° | 0.034 @ +29° (0.04 Hz) … 0.0024 |
+| log chirp 1→82.5 Hz, sine | stream 660 Hz, 8 per period at the top | 100 sweeps | 0.96–0.98 @ ±0.5° | 0.0004–0.0022 |
+| log chirp 1→165 Hz, square | stream 660 Hz, 4 per period at the top | 100 sweeps | 0.996–1.005 @ −0.4…+0.02° | 0.0008–0.0020 |
+| sweep 0.02, 0.05, 0.1 Hz (REPEAT 1) | streams at 40–200 Hz, 1999 per period | 1 sweep, 324 s | 0.924 @ −2.8°, 0.999, 1.001 | 0.034 @ +60°, 0.021 @ +8°, 0.013 @ −26° |
+| sweep 50–277.8 Hz | stored runs at 800–1111 Hz, 4–20 per period | 325 sweeps | 0.9993–0.9998 (sd 0.002–0.003) @ −0.06…−0.11° | 0.0019–0.0036 (noise) |
+
+- **Highest.** Gapless without end, a stream at its 660 Hz floor: square and square chirp 165 Hz
+  (4 samples per period), 20 % pulse 132 Hz (5: 1 on), sine and sine chirp 82.5 Hz (8), multisine
+  top tone 163 Hz (4). When REPEAT events fit one stored run (≤ 1999 samples), 1111 Hz sampling:
+  square 277.8 Hz (REPEAT ≤ 499), sine 138.9 Hz; a stepped sweep is stored point by point and
+  reaches 277.8 Hz at any REPEAT. Back-to-back stored runs (gaps) go no higher. Two-level waves
+  read 1.001–1.006 on the leaf at the top: light and samples stay locked to the last sample.
+- **Lowest.** The planner goes down to 8.3e-6 Hz (1999 samples × 60 s), always gapless; the table
+  is the practical limit: one period is ≤ 1999 samples, so 0.01 Hz samples at 20 Hz. Down there
+  the paper stops being a clean reference: **F is the paper's photobleaching**, an integrator
+  (phase +86…+95°, gain ∝ 1/f: 0.057 at 0.01 Hz, 0.027 at 0.03, 0.016 at 0.07, at the floor from
+  ≈ 0.5 Hz), and **the leaf check falls to 0.91–0.95 with a 2–6° lead** at 0.01–0.02 Hz: the light
+  the leaf channel sees falls a few % during a 50 s on-phase (the staircase's up/down difference
+  below, LED warming or the paper's own fluorescence in that channel).
+- **F on the paper is the instrument's floor** above ≈ 0.5 Hz: ≤ 0.005 relative F modulation per
+  relative light modulation from 0.5 to 278 Hz, with no stable phase (the 10 Hz sine's 2 s blocks
+  wander from −150° to −25° and back over the first 200 s; multisine tones sit at the level of the
+  unexcited bins, 1e-4 … 1e-3). s630 and r630 each fall with the light (gain 0.006–0.024, phase
+  +169…+177°: crosstalk); their ratio cancels it to < 0.005. A leaf's F modulation is read against this floor.
+- **F's light reference at the top.** The analysis takes the light as held for a whole sample
+  (`zoh`: right for a target slower than a sample); a target that follows the light at once is
+  read at the sample instant. The two differ by 360·f·(T/2 − w) and ×1/sinc(f·T), w = the write
+  instant after the edge: ≈ 680 µs in a 1515 µs stream, close to T/2, so 4.8° and ×1.111 at 165 Hz
+  (4 per period), 3.5° ×1.069 at 132 Hz, 2.2° ×1.026 at 82.5 Hz, 0.1° at 0.01 Hz.
+
+**Fixed after these runs** (offline checks for each; `fmod_plans_offline.py`):
+
+- **Chirp analysis.** `tf_chirp` took a straight line (drift) out of the response before the FFT
+  but not out of the light, so the slope a sweep's own table has went into the light's lowest
+  lines only. A noiseless instantaneous channel then read 0.886 / 1.089 in a log chirp's lowest
+  bins and 0.812 / 1.222 in the square chirp's, and ± 1–4 % up to ≈ 10 Hz — the paper's leaf
+  numbers bin for bin (square chirp above 3 Hz: 0.977, 1.017, 0.989, 0.995, 0.984 synthetic;
+  0.979, 1.015, 0.987, 0.992, 0.981 measured). The same line now comes out of both: synthetic
+  chirps read 1.000 @ 0.00° in every bin, and played again the square chirp 1→165 Hz reads
+  0.996–1.005 in every bin (0.887 / 1.068 before). The no-target run's linear-chirp bin at 0.96
+  Hz (§1c) was mostly this; the dwell-based band stays (those bins have the largest errors).
+- **Lock-in drift term.** The response was fitted with a drift term, the light without: over a few
+  periods the term takes a share of the fundamental from the response alone (a 20 % pulse over 3
+  periods read 0.969 @ +2.6° on an ideal channel). Both get the same fit now (also `tf_multisine`).
+- **Nyquist.** A square or pulse keeps ≥ 4 samples per period (at 2 a square sits at half the
+  sampling rate, where the fit has no sine part: gain 1.1–1.4× and no phase); a lock-in refuses
+  f ≥ fs/2 and prints harmonics at or above it as `n/a` instead of an alias.
+- **The slowest chirps** were planned with a sample period above the firmware's 60 s (failing
+  only at `amb.run`) and could get an empty analysis band; the period is capped at 60 s, a chirp
+  with nothing to analyse is refused, and the "narrow the band" hint counts the 60 s cap.
+
+**The light against the current** (`fmod_ledcurve.py`: 0, 4 … 254 … 4 mA, 140 ms per level, two
+rounds; median of each level's last 3 samples). Two-level waves from 0 mA read 1.00 on the leaf,
+waves with many levels 0.94–0.98 at every frequency, the second harmonic at 180°. A two-level wave
+from 0 mA cannot show a static curve (two currents, two light levels: the relative modulation is
+the same whatever the curve); a sine and a multisine can. The leaf channel's staircase curve,
+against the line through 0 and 254 mA: 0.09 at 4 mA, 0.47 at 10, 1.14 at 20–50, 1.04 at 100, 1.00
+above 150. Through that curve alone the leaf check should read sine 10 Hz 0.976 (measured 0.980),
+sine 82.5 Hz (8 levels) 0.963 (0.953), multisine 0.941–0.953 (0.945–0.960), square 1.000 (1.0015):
+**the many-level shortfall is a static curve between the current and the leaf channel's reading**.
+Which of the two bends is open: `s_dark` (the paper's actinic-excited fluorescence) bends the
+other way, smoothly (0.30 at 4 mA, 0.84 at 30, 1.03 at 254 against its own line through 190 mA),
+so at least one channel is not linear in the light. Going down the staircase reads 0.3–3.9 % of
+full lower than going up at the same current (larger at higher current): a slow, history-dependent
+loss of light (the low-frequency leaf lead above). Until the light is calibrated against an
+independent meter, F's gain from a sine, multisine or sine chirp carries a few % of this; square,
+pulse and the stepped sweep from 0 mA do not.
 
 ## 2. Bench results (AmbitV003, fluorescent reference paper, 2026-11-17)
 
@@ -366,7 +477,9 @@ table; no diag verbs in the release image. F scatter 0.25–0.44 % per sample on
 ## 4. Notebook results on the reference paper
 
 - Dark channel `leaf` (minus its actinic-off level) vs the table: **gain 0.995–1.000, phase
-  −0.13…−0.6° from 0.5 to 100 Hz**, square/multisine/chirp alike. The phase shrinks with
+  −0.13…−0.6° from 0.5 to 100 Hz**, square/multisine/chirp alike. (On 2026-12-11 the same kinds of
+  waves over 0–254 mA read 0.94–0.98 on the paper where two-level waves read 1.00, §1d; what
+  changed between the two runs — paper placement, its bleaching, the head — is not known.) The phase shrinks with
   frequency, so it is not timing (10 µs would be 0.36° at 100 Hz, growing with f): it is the dark
   level creeping up within each on-phase. Square harmonics match theory (h3 = 0.332 vs 1/3; 20 %
   pulse h2/h1 = 0.806, h3/h1 = 0.535 vs 0.809, 0.539).
@@ -392,11 +505,17 @@ table; no diag verbs in the release image. F scatter 0.25–0.44 % per sample on
   only with the CH9102 on this Windows PC so far, and its trigger is unknown (not reading late,
   not process launches). Worth trying another driver version or bridge, or 3 Mbaud. The helper
   drops what it breaks, so it costs repetitions, not correctness.
-- Run the notebook on a leaf or the reference paper: with nothing in front of the head, F is the
-  crosstalk floor and the leaf check is noise-limited (§1c).
-- Leaf check below 1 for waves with many levels (sine 0.979, multisine ≈ 0.94; two-level waves
-  ≈ 1.00, §1c): measure the LED's light vs current on the reference paper; if it is sublinear,
-  reference F to the measured light (the leaf channel) instead of the current for those waves.
+- Run the notebook on a leaf (done on the reference paper, §1d).
+- The light against the LED current (§1d): the leaf channel and `s_dark` bend opposite ways, so
+  measure the light with an independent linear meter (a calibrated photodiode or PAR sensor at the
+  leaf plane) over 0–254 mA; then give the helper a per-unit current → light table and refer F to
+  the light for many-level waves. Until then, square, pulse and the stepped sweep from 0 mA carry
+  no error from it. The November notebook (§4) read 0.995–1.000 on multisines and chirps over the
+  same range: repeat the staircase there first, to see whether the curve moves with the setup.
+- Below ≈ 0.05 Hz the light falls a few % during long on-phases (§1d: leaf check 0.91–0.95, 2–6°
+  lead; staircase up/down 0.3–3.9 %): LED warming or the paper's own fluorescence in the leaf
+  channel, to be told apart on a non-fluorescent white target. The paper's F is its photobleaching
+  there; a photostable fluorescence reference would give the instrument's own low-frequency floor.
 - Ambyte binary path untouched → `plans/HW_CONFORMANCE.md` not required for this branch; re-run it
   if the fast-path helpers are ever used by `run_arr_trigger`.
 
