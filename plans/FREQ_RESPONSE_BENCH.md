@@ -3,9 +3,14 @@
 > Status (2026-11-17): **implemented and hardware-tested** on AmbitV003 against a fluorescent
 > reference paper (office, low ambient). Bench checks B1–B4 run with the diag verbs; the shipped
 > verbs `fwav` / `frun` / `fdump` pass a 34-point acceptance test on the release image; the
-> notebook `notebooks/ambit_frequency/fluo_freq_response.ipynb` (square, sine, multisine, chirps,
-> stepped sweep; helpers in `notebooks/ambit_frequency/helper_ambit_frequency.py`, incl. `sine_plan()`
-> for the sine limits) executes end to end on the device. Binary (Ambyte) path and router untouched.
+> notebook `notebooks/ambit_frequency/fluo_freq_response.ipynb` (square, pulse, sine, multisine,
+> chirps, stepped sweep; helpers in `notebooks/ambit_frequency/helper_ambit_frequency.py`) executes
+> end to end on the device. Binary (Ambyte) path and router untouched.
+>
+> 2026-12-10/11: every notebook section is now settings → plan → run → analyse: the user gives a
+> frequency, the light's offset and amplitude (and the wave's own settings), and `plan_*()` picks
+> the table and sampling with whole samples per period, no gap between repetitions and the most
+> gain/phase information per second (§1c). Every waveform ran 5 minutes on AmbitV003 (§1c).
 >
 > Extension (2026-12-09): `frun` takes three optional trailing arguments — **repeats** (play the
 > table R times, 0 = until aborted), **output** (store / stream / average) and **far-red** — so a
@@ -68,10 +73,12 @@ without them, or with them at their defaults (`…,1,0,0`), gives the original r
   fr_train_us fr_on floor_us sink_us` — a stream's first line, before any light.
 - **Refuse rather than mistime.** The shortest accepted period ("floor") = write start + 300 µs
   write budget (+ the row time for a stream), at least 750 µs. Write start: `wdelay_us`; a
-  stream ≥ 1100 µs (wake + read-out); far-red ≥ the far-red sequence + 10 % (an edge into the
+  stream ≥ its read-out (1100 µs when the core light-sleeps through the sequence, 600 µs in WFI;
+  a stream uses the quietest mode whose floor its period meets — 2026-12-10, §1b); far-red ≥ the
+  far-red sequence + 10 % (an edge into the
   train is swallowed, −4; the actinic write also waits for the train's end, so it never lands in
-  the far-red tail — a window B1 never measured). Row time: the longest possible row at
-  115200 baud (8 digits per raw word) + 200 µs. Below the floor: `ERROR frun -20 floor_us=<floor>`
+  the far-red tail — a window B1 never measured). Row time: the longest possible row at the
+  reply baud (8 digits per raw word) + 200 µs. Below the floor: `ERROR frun -20 floor_us=<floor>`
   (with a new argument given; the original call keeps the bare `ERROR frun -20`). To ask for the
   floor, request 750 µs (`query_floor()` in `fmod_host.py`, `Ambit.floor()` in the notebook helper).
 - Abort: any host byte, as before, **repeated**: a store/average until the reply starts, a
@@ -86,8 +93,9 @@ without them, or with them at their defaults (`…,1,0,0`), gives the original r
 | Run | Floor | Rate |
 |---|---|---|
 | store, any repeats, no far-red | 750 µs | 1333 Hz (unchanged) |
-| stream slots 2, ≤ 100 samples / 1000–9999 / open-ended | 8110 / 8284 / 8804 µs | 123 / 121 / 114 Hz |
-| stream slots 3, 1000 samples | 9759 µs | 102 Hz |
+| stream slots 2, ≤ 100 samples / 1000–9999 / open-ended | 7610 / 7784 / 8304 µs (was 8110 / 8284 / 8804 before §1b) | 131 / 128 / 120 Hz |
+| stream slots 3, 1000 samples | 9259 µs (was 9759) | 108 Hz |
+| stream at 2 / 3 / 4 Mbaud reply (§1b), slots 2, 1000–9999 / open-ended | 1485 / 1356 / 1292 µs · 1515 / 1376 / 1307 µs | 673 / 737 / 774 Hz · 660 / 727 / 765 Hz |
 | far-red store (fr_reps 1, train 2550 µs, fr_on 0.386) | 3105 µs | 322 Hz |
 | far-red stream slots 3, 400 samples | 11464 µs | 87 Hz |
 | far-red at 20 ms / 100 ms / ≥ 0.7 s | fr_reps 7 / 36 / 255 | fr_on 0.42 / 0.43 / 0.31 at 1 s |
@@ -96,6 +104,199 @@ Examples: `frun,750,2,0,0,39` (a 50-level table 39 times, stored: 1950 samples a
 `frun,8284,2,0,0,30,1` (100 levels × 30 streamed: 3000 rows) · `frun,8804,2,0,0,0,1` (streamed
 until `\n`) · `frun,1000,2,0,0,50,2` (100 positions × 50 repeats averaged: 5000 samples → 100
 rows) · `frun,3105,3,0,0,19,0,1` (far-red, stored) · `frun,11464,3,0,0,4,1,1` (far-red, streamed).
+
+## 1b. Fast reply baud and back-to-back repeats (2026-12-10)
+
+Goal: play any event (a table) over and over **with the smallest possible gap between
+repetitions**, `REPEAT = 0` meaning until the host stops it. At 115200 baud the link carries
+≈ 120 streamed rows/s, so a table sampled at 0.4–1 kHz could only be repeated as separate stored
+runs, each followed by ≈ 9 s of row transfer. Two changes:
+
+**Reply baud** — `frun,…,<farred>,<baud>` and `fdump[,<baud>]` (eighth / first optional argument;
+absent or 0 = 115200, else 115200 … 4 000 000). UART0 stays at 115200 for everything else (Ambyte
+wire, banner, every other verb); only that command's reply runs at `baud`:
+
+1. the device prints `frun_baud: <baud>` at 115200, flushes, switches;
+2. the host switches its port and sends `G`; the device waits ≤ 2 s for it (other bytes dropped);
+   no `G` → back to 115200, `ERROR frun_baud <baud>`, and the reply continues at 115200 (a stream
+   is called off before any light, rc −24: its rows were budgeted for the faster line);
+3. the reply; after its last line (`frun end`) the device flushes and returns to 115200; the host
+   switches back once it has read that line.
+
+A stored or averaged run switches only after the run (the measurement never waits on the host); a
+refusal before any sample never switches. Any byte at any baud still aborts. A stream's floor
+counts its rows at the reply baud. Firmware without the option ignores the token (BAD COMMAND to
+the leftover): the notebook helper probes with `frun,0,…,<baud>` (refused while parsing, echoes
+`baud=`) and checks the bridge with an `fdump,<baud>` (`connect()` → `frun_baud_ok`, `link_ok`).
+
+**Stream quiet mode** — a stream used to assume ≥ 3 ms periods and always light-slept through the
+sequence (read-out done 1100 µs after the edge). With fast rows that assumption no longer holds:
+a stream now uses the quietest mode whose floor its period meets — light sleep (read-out 1100 µs)
+or WFI (600 µs). Every period accepted before still sleeps; the periods between the WFI floor and
+the sleep floor are new and run in WFI (`quiet=1` in the header). The floors at 115200 drop by
+500 µs (table in §1a). Rows are still flushed before the sink returns, so no row is on the line
+during a sequence.
+
+Bench (AmbitV003 on COM3, CH9102 bridge):
+
+| reply baud | stream floor (3000 / open) | 1999-row stored reply | 20 000-row stream at its floor | row time (budget) |
+|---|---|---|---|---|
+| 115200 | 7784 / 8304 µs | 8.7 s | (3000 rows, `fmod_hwtest.py`) | 4672 (6884) µs |
+| 2 M | 1485 / 1515 µs | 0.58 s | all rows, in order, `max_late` 6 µs | 479 (590) µs |
+| 3 M | 1356 / 1376 µs | 0.41 s | all rows, in order, `max_late` 4 µs | 400 (460) µs |
+| 4 M | 1292 / 1307 µs | 0.34 s | all rows, in order, `max_late` 6 µs | 361 (395) µs |
+
+5 stored 1999-row replies per baud: no broken row, no re-read. Default reply baud 2 M (CH340-type
+bridges stop at 2 M; 4 M leaves 34 µs of row margin). A lost `G` (forced: host listening at
+1 Mbaud) → device back at 115200 after 2 s, helper back after 2.5 s, next stream normal.
+Noise at constant light (100 mA, 1500 samples, two alternating rounds): F's relative sd
+2.3–2.8 % for a stored run (sleep), a stream at 1.6 ms (WFI) and a stream at 2.2 ms (sleep) alike
+— the run-to-run spread is larger than any mode difference at 630 nm (this unit, no fluorescent
+target; the WFI penalty of the original quiet-mode bench was on the far-red slot).
+
+**Back to back** — `Ambit.repeat(name, table, period_us, R)` (notebook helper) takes the way with
+the smallest gap: table × R ≤ 1999 → one stored run with `repeats` (gapless at any rate); longer
+and period ≥ the stream floor → one stream (gapless, no limit); faster → stored runs of as many
+whole tables as fit, back to back from a worker thread (persisted, so the light holds the table's
+last level in between; gap = the reply + the restart: 0.45–0.59 s at 2 M). `R = 0` until the
+kernel is interrupted (stream and stored runs both stop cleanly, rc −24, light off). Every cell of
+`notebooks/ambit_frequency/fluo_freq_response.ipynb` has a `REPEAT` parameter on top of this,
+with a live view (last repetition over the mean, one point per repetition) and analysis of the
+mean repetition. `fmod_hwtest.py` re-run on this firmware: 114/114 (115200 paths unchanged);
+`fmod_repeat_bench.py COM3` (reply baud at 2/3/4 M, lost handshake, every `repeat` way, `REPEAT 0`
+stopped by an interrupt in stream and stored-run mode): 33/33.
+
+## 1c. Planned experiments: frequency, offset, amplitude in — table and sampling out (2026-12-10)
+
+Goal: the notebook asks only for what the experiment is — a frequency (a band for a multisine or
+chirp, a list for a sweep), the light's **offset** (the light at the bottom of the wave) and
+**amplitude** (how far above it the wave rises: the light spans offset … offset + amplitude mA),
+the wave's own settings and `REPEAT` — and the helper picks the table, the sample period and how
+to play it, **without jitter between repetitions and with the most gain/phase information per
+second**. Helper section "experiments: plan → run → analyse":
+
+| Plan | One `REPEAT` event | Wave-specific settings |
+|---|---|---|
+| `plan_square(freq, offset_ma, amplitude_ma, repeat, duty=0.5)` | one period ("pulse" when duty ≠ 0.5) | `duty` |
+| `plan_sine(freq, offset_ma, amplitude_ma, repeat)` | one period (≥ 8 samples) | — |
+| `plan_multisine(f_lo, f_hi, offset_ma, amplitude_ma, repeat, n_tones=10, phases="minimax")` | one table = one period of `f_lo` | tones on odd multiples of `f_lo`, log-spaced, top tone ≥ 4 samples per period |
+| `plan_chirp(f_start, f_end, offset_ma, amplitude_ma, repeat, kind="log", shape="sine", duration_s=None)` | one sweep | `kind` linear / log / quadratic, `shape` sine / square; automatic duration ≥ 2 cycles of the lowest frequency |
+| `plan_sweep(freqs, offset_ma, amplitude_ma, repeat=1, periods=6, settle=1, duty=0.5)` | the whole stepped sweep | every point planned as `plan_square`; settle periods dropped from the analysis |
+
+`print(plan)` states what will be played and what was given up (frequency nudged, duty rounded,
+the alternatives with their error ratio); `plan.preview()` draws the table; `amb.run(plan)` plays it
+with a live view (`REPEAT 0`: until the kernel is interrupted, light off, partial data kept);
+`analyse(rep)` gives gain and phase per channel with standard errors. Every notebook section is
+three cells: settings + plan, run, analyse.
+
+**Jitter.** The case that started this (`square(60, 5000, 1000, duty=0.2)`, analysed at 1 Hz)
+had 3.33 samples per period at 200 Hz: periods of 3, 3 and 4 samples, an on part of 0.67 samples.
+`square()` also had a float edge (`(f·t) % 1` landing just under a whole cycle put one sample per
+few periods on the wrong side; the old 1 Hz pulse had 41 on-samples in one of five periods, 40 in
+the others); fixed with a tolerance and checked on 129 250 whole-sample cases. The plans rule
+the class out by construction:
+
+- every modulation period is the same whole number of samples, the sample period a whole number of
+  µs; the frequency moves ≤ 0.1 % onto that grid when it must (printed), and an exact frequency is
+  taken whenever it costs ≤ 15 % of the sampling rate;
+- a pulse's on part is a whole number of samples, duty within 0.5 % of a period (else the nearest,
+  noted); a multisine's tones are whole cycles of its table;
+- repetitions follow each other on one sample grid with no gap: one stored run when REPEAT × table
+  ≤ 1999 samples, else one stream. Stored runs back to back (gap ≈ 0.13 s + the reply, ≈ 0.4–0.6 s
+  at 2 Mbaud) only when nothing gapless fits, or with `prefer="rate"`.
+
+What the AMBIT adds is small: sample edges ≤ 7 µs late, and the light's write instant (`w_us`)
+has sd 3–7 µs (0.6–3.3 µs with `wdelay` pinned — not used: < 0.2° at 100 Hz).
+
+**Rate.** Information per second for gain and phase ∝ sampling rate / noise². The AMBIT's quiet
+mode around a sample sets the noise (AmbitV003, constant 100 mA, 1500 samples, three alternating
+rounds; F relative sd after a quadratic detrend):
+
+| way | sample period | sequence | F sd / mean |
+|---|---|---|---|
+| stored | 750 µs | busy-wait | 4.0–4.9 % |
+| stored | 850 µs | busy-wait | 3.7–4.4 % |
+| stored | 900 µs | WFI | 2.3–3.3 % |
+| stored | 1000 µs | WFI | 2.0–2.2 % |
+| stored | 1515 µs | light sleep | 2.0–2.4 % |
+| stream (2 Mbaud) | 1515 µs (floor) | WFI | 2.6–2.8 % |
+| stream (2 Mbaud) | 2100 µs | light sleep | 2.2–2.4 % |
+
+So a plan never samples faster than 900 µs (1111 Hz in WFI carries ≈ 2.4× the information of
+750 µs busy-waiting), and the ways are scored rate / noise² with noise 1.0 (stored), 1.2 (stream
+below its sleep floor), 1.05 (stream in light sleep), back-to-back stored runs × their duty. The
+gapless way with the best score wins; the printed alternatives give the error ratio √(score
+ratio) in the same time.
+
+**Analysis.** Periodic waves: lock-in over all periods against the zero-order-hold light,
+± = standard error over ≈ 2 s blocks, figure = the mean period ± sd plus F's gain and phase per
+block. Multisine: tones from the mean table, ± over tables. Chirp: log bins from the mean sweep,
+± over sweeps. Sweep: mean ± sd over sweeps ("n/a" for one). The dark `leaf` channel is the light
+check: its dark level is the 0 mA samples, or the intercept of leaf vs light when no sample is at
+0 mA (the minimum biased the gain to 1.25 with an offset).
+
+**Checks.** Offline (`plans/bench_freqresp/fmod_plans_offline.py`, no AMBIT): 17 640 periodic
+plans (0.03–200 Hz × 5 duties × 5 REPEATs) — whole samples, duty, frequency within 0.1 %, period
+≥ 900 µs, store only when it fits — 0 bad; multisine tones whole odd cycles; chirps plan; refusals
+raise; synthetic runs through every analysis and live view give leaf gain 1.000 at 0°; lost and
+reordered rows fold into whole repetitions only; the chirp analysis bands below.
+
+**Lost rows.** The device sends every streamed row, in order, but on this PC the USB-serial
+driver (CH9102, Windows, 2 Mbaud) now and then mangles ≈ 0.1 s of a stream: twice in two
+5-minute 10 Hz sine streams (89 and 90 rows lost, in one burst each), none in ≈ 25 min of the
+other waveforms. The broken lines show chunks handed over out of order — row 91619's first 21
+bytes glued to the whole of row 91597. It is not the host reading late: a reader stalled for 0.1
+… 4 s on purpose loses nothing (the driver buffers ≥ 138 kB), and bursts of process launches
+during a 100 s stream caused no loss either. `Repeats` used to fold by row count, so a lost row
+shifted every later row against the table: the mean period, the multisine and chirp means and the
+leaf check went wrong while the time-based lock-in stayed right. Now `Repeats` keeps whole
+repetitions only: rows whose `act_mA` is not the table's at their `idx`, whose `idx` does not sit
+between its neighbours' (glued pieces) or that come after a later row (reordered) are dropped,
+and every repetition a hole touches, on either side, is left out (`rep.lost`, `rep.dropped`;
+printed, and in the analysis header). A sweep point that lost a sample is played again (≤ 2
+times). Stored runs are re-read with `fdump` when a row breaks, as before.
+
+**5-minute run of every waveform** (`plans/bench_freqresp/fmod_notebook_soak.py`, 2026-12-10,
+AmbitV003 on COM3, no target in front, office light; the notebook as shipped with `REPEAT = 0`,
+each run stopped by a kernel interrupt after 305 s; 2459 s in all):
+
+| Section | Plan | Played | F gain ± SE | F phase ± SE | Leaf check |
+|---|---|---|---|---|---|
+| square 2 Hz, 0→254 mA | stream 660.1 Hz, 330 per period, 2.0002 Hz | 608 periods, 304.4 s, no gap | 0.02821 ± 0.00018 | −174.6 ± 0.2° | 0.969 @ −1.6° |
+| pulse 1 Hz, 20 % | stream 625 Hz, 625 per period (125 on), exactly 1 Hz | 304 periods, 304.4 s, no gap | 0.01120 ± 0.00014 | −172.3 ± 0.3° | 0.946 @ −2.2° |
+| sine 10 Hz | stream 660.1 Hz, 66 per period, 10.001 Hz | 3043 periods, 304.5 s, no gap; 89 rows lost (14 broken lines) | 0.02800 ± 0.00023 | −178.6 ± 0.2° | 0.769 @ −0.6° (rows misaligned) |
+| multisine 0.5–49.5 Hz, 10 tones | stream 625 Hz, 1250-sample table | 152 tables, 304.2 s, no gap | 0.025–0.030 | −162…−179° (± 0.7–2.7°) | 0.87–1.21 |
+| log chirp 0.5→50 Hz, sine | stream 499.5 Hz, 4 s sweeps | 75 sweeps, 303.8 s, no gap | 0.027–0.035 (± 0.0005–0.0007) | −174…−181° (± 0.8–1.3°) | 0.93–0.99 |
+| linear chirp 0.5→50 Hz, sine | as above | 75 sweeps, 303.9 s, no gap | 0.025–0.034 | −125° at 0.96 Hz, else −171…−182° | 0.88–1.14 |
+| quadratic chirp 0.5→20 Hz, square | as above (25 samples per period at 20 Hz) | 75 sweeps, 303.9 s, no gap | 0.014–0.025 | −165…−179° | 0.86–1.15 |
+| stepped sweep 0.5–100 Hz | 0.5–1 Hz streamed at 625 Hz, 2 Hz stored at 500 Hz, 5–100 Hz stored at 1 kHz | 9 sweeps (the 10th stopped and not used) | 0.023–0.031 (sd over sweeps 0.005–0.009) | −159…−176° | ≈ 1, except 5 and 100 Hz (one bad sweep; sd > 1) |
+
+Every run streamed or stored with no gap, kept `max_late` ≤ 7 µs and `guard_late` 0, and stopped
+cleanly on the interrupt (light off, data kept). F here is not a leaf: with nothing in front of
+the head it is the crosstalk floor, drifting (the square's per-block F gain fell from 0.037 to
+0.026 over the first 50 s, then held). The leaf check is noise-limited for the same reason (the
+dark channel sees ≈ 7 counts of modulation); on the reference paper it reads 0.995–1.000 (§4).
+Findings, fixed after the run:
+
+- the sine lost 89 of 200 961 rows; folding by row count misaligned everything after the burst
+  (a spike in the mean-period r630, leaf 0.77): see **Lost rows** above;
+- the linear chirp's lowest bin (0.96 Hz, −125°, leaf 1.14 @ +6°) gets ≈ 10 % of the median
+  bin's light: a linear sweep hurries through its low end. `Plan.analysis_band` now starts where
+  every log bin holds the sweep for ≥ 25 % of the median bin's time: 1.47 Hz for this chirp, log
+  and quadratic chirps unchanged (0.75 Hz);
+- the sweep's leaf outliers at 5 and 100 Hz are not room light (leaf at 0 mA, 1 kHz: 0.08 counts
+  at 100 Hz against 2.4 counts of noise): the leaf sees ≈ 7 counts of the light, its relative gain
+  divides by that and swings with a few counts of baseline drift. `analyse()` now says so when the
+  leaf sees < 50 counts of the light.
+
+**Notebook as shipped** (2026-12-11, AmbitV003; the leaf channel now sees the light well, and F
+is 0.0006–0.017, the order of the reference paper's 0.003–0.008; outputs saved in the notebook):
+223 s, every section gapless, no row lost. Leaf check: square, pulse and every sweep point
+0.99–1.006 @ −0.2…−0.6°; sine 0.979 with h2 0.05 @ 180°; multisine 0.93–1.04; log chirp 0.94–1.05
+(0.85 in its lowest bin). The waves with many levels read a few % low where two-level waves read
+1: the light looks slightly sublinear in the LED current (the sine's second harmonic at 180° is
+compression), which a two-level wave cannot show. If so, F's gain from a sine, multisine or chirp
+carries the same factor (§5).
 
 ## 2. Bench results (AmbitV003, fluorescent reference paper, 2026-11-17)
 
@@ -187,6 +388,15 @@ table; no diag verbs in the release image. F scatter 0.25–0.44 % per sample on
   bleaching here); a photostable fluorescence reference for crosstalk calibration.
 - First leaf runs (dark-adapted, stepped sweep with settle periods, then chirp for the fast band).
 - openJII JSON envelope handler for `fwav`/`frun` (console only so far).
+- The USB-serial burst that loses ≈ 90 rows of a 2 Mbaud stream every few minutes (§1c): seen
+  only with the CH9102 on this Windows PC so far, and its trigger is unknown (not reading late,
+  not process launches). Worth trying another driver version or bridge, or 3 Mbaud. The helper
+  drops what it breaks, so it costs repetitions, not correctness.
+- Run the notebook on a leaf or the reference paper: with nothing in front of the head, F is the
+  crosstalk floor and the leaf check is noise-limited (§1c).
+- Leaf check below 1 for waves with many levels (sine 0.979, multisine ≈ 0.94; two-level waves
+  ≈ 1.00, §1c): measure the LED's light vs current on the reference paper; if it is sublinear,
+  reference F to the measured light (the leaf channel) instead of the current for those waves.
 - Ambyte binary path untouched → `plans/HW_CONFORMANCE.md` not required for this branch; re-run it
   if the fast-path helpers are ever used by `run_arr_trigger`.
 

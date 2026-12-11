@@ -14,16 +14,32 @@ acquired (OUT_STREAM: no 1999-sample limit), keep one sum per table position ove
 (OUT_AVERAGE), and switch on the far-red treatment slots between samples (farred, slots 3).
 Streams and far-red have a longer shortest period: floor() / query_floor() ask the firmware.
 
+REPLY BAUD. frun / fdump can answer at a faster baud (FAST_BAUD, handshake "frun_baud:"; the
+AMBIT returns to 115200 after the reply), so a stream reaches 1.5 ms per sample instead of
+8.3 ms and a stored run's 1999 rows come back in 0.6 s instead of 9 s. connect() checks the
+firmware supports it.
+
+REPEATS. Ambit.repeat() plays a table R times back to back (0 = until the kernel is interrupted)
+the gapless way when there is one (one stored run, or a stream), else as stored runs of whole
+tables with a short gap between them; Repeats holds every sample, each repetition and their mean.
+
 Sections
 - firmware limits   MIN_PERIOD_US, MAX_PERIOD_US, MAX_SAMPLES, OUT_*, actual_ma(), snap_ma()
 - serial link       open_port, wake, find_ambit, upload_table, run_table, query_floor, fdump, abort
-- session           connect() -> Ambit: measure(), stream(), floor(), stream_floor(), lights_off(),
-                    runs, fdump(), abort()
+- reply baud        FAST_BAUD, frun_baud_ok() (the handshake itself lives in _collect / run_table)
+- session           connect() -> Ambit: run(plan), measure(), repeat(), stream(), floor(),
+                    stream_floor(), lights_off(), runs, repeated, fdump(), abort()
 - run container     Run: time axis, carrier, s630 / r630 / F, raw columns (or per-position means)
-- sampling plans    sine_plan(), sweep_period(), stream_plan()
-- waveforms         square, sine, multisine (+ odd_log_bins), chirp
-- analysis          ls_phasors, lockin, dark, tf_multisine, tf_chirp, plot_run, print_lockin
-- live view         LiveModulationPlot (on_update of Ambit.stream: last periods + running lock-in)
+- repeats           Repeats: run (all samples), rep(r), mean(), stack(), per_rep(), gaps_s
+- waveforms         square, sine, multisine (+ odd_log_bins), chirp: raw tables
+- analysis          ls_phasors, lockin, dark, tf_multisine, tf_chirp, plot_run, print_lockin,
+                    print_repeat_lockin
+- live views        LiveModulationPlot (one-period tables: last periods + running lock-in),
+                    LiveRepeatPlot (any table: last repetition over the mean + per-repetition
+                    metrics, e.g. lockin_metrics(f))
+- experiments       plan_square / plan_sine / plan_multisine / plan_chirp / plan_sweep (frequency,
+                    light offset and amplitude, REPEAT -> the table and sampling with no jitter and
+                    the most information per second), amb.run(plan), analyse(result)
 """
 import json
 import math
@@ -66,14 +82,25 @@ _partial = {}
 
 
 def _readline(ser):
-    """One whole line, or '' if none is complete yet. pyserial's timeout covers the whole
-    readline() call, so a host that falls behind can get half a line back; the half is kept until
-    its newline arrives, instead of turning one CSV row into two broken (dropped) ones."""
-    buf = _partial.pop(id(ser), b"") + ser.readline()
-    if buf and not buf.endswith(b"\n"):
-        _partial[id(ser)] = buf
-        return ""
-    return buf.decode("ascii", errors="replace").strip()
+    """One whole line, or '' if none is complete within the port timeout. Reads whatever the
+    driver holds in one call (a fast-baud stream brings ~50 kB/s; pyserial's readline() reads
+    byte by byte) and keeps the rest, including half a line, for the next call — a CSV row is
+    never split into two broken (dropped) ones."""
+    key = id(ser)
+    buf = _partial.get(key, b"")
+    i = buf.find(b"\n")
+    if i < 0:
+        buf += ser.read(max(1, ser.in_waiting))
+        i = buf.find(b"\n")
+        if i < 0:
+            _partial[key] = buf
+            _baud_watchdog(ser)
+            return ""
+    _partial[key] = buf[i + 1:]
+    ln = buf[:i].decode("ascii", errors="replace").strip()
+    if key in _switched and LINE_OK_RE.match(ln):
+        del _switched[key]              # the fast reply is readable
+    return ln
 
 
 def flush_input(ser):
@@ -129,6 +156,8 @@ def wake(ser, tries=4, wait=1.0):
     After ~2 min idle the AMBIT light-sleeps, and the first bytes only wake it. A reply also
     latches the text host, so the device does not sleep while we talk.
     """
+    if ser.baudrate != BAUD:            # a reply that ended badly at the fast baud
+        ser.baudrate = BAUD
     for _ in range(tries):
         flush_input(ser)
         ser.write(b"hello\n")
@@ -162,14 +191,87 @@ def find_ambit(port=None):
 
 
 def _collect(ser, done, timeout):
+    """Lines until done(line) (included). Follows a fast-baud handshake ("frun_baud:") if one comes;
+    the port is back at BAUD when this returns or raises."""
     lines, deadline = [], time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ln = _readline(ser)
+            if ln:
+                if _follow_baud(ser, ln):
+                    continue
+                lines.append(ln)
+                if done(ln):
+                    return lines
+        raise AmbitError(f"timeout after {timeout:.0f} s; last lines: {lines[-3:]}")
+    finally:
+        _baud_back(ser)
+
+
+# ── fast reply baud ────────────────────────────────────────────────────────────────────────
+# frun / fdump take an optional reply baud: the AMBIT prints "frun_baud: <baud>" at 115200,
+# switches, and waits up to 2 s for 'G' at the new speed; the reply follows at that speed and the
+# device returns to 115200 after the reply's last line ("frun end" / an ERROR). The host switches
+# its port on the announcement and back after the last line. If the 'G' is not heard the device
+# answers "ERROR frun_baud <baud>" at 115200 and goes on there (a stream is called off).
+FAST_BAUD = 2_000_000           # default reply speed; frun_baud_ok() checks the firmware has it
+MAX_REPLY_BAUD = 4_000_000      # do_command.h kReplyBaudMax (CH9102 bridge limit)
+BAUD_RE = re.compile(r"frun_baud: (\d+)")
+LINE_OK_RE = re.compile(r"(frun|idx,|pos,|ERROR|\d)")   # a reply line read at the right speed
+BAUD_ACK_S = 2.5                # the device gives up after 2 s without 'G' and goes back to 115200
+_switched = {}                  # id(ser) -> when we switched and sent 'G' (until a good line arrives)
+
+
+def _follow_baud(ser, ln):
+    """True if `ln` was a baud announcement or refusal (handled here, not part of the reply)."""
+    m = BAUD_RE.fullmatch(ln)
+    if m:
+        _partial.pop(id(ser), None)     # nothing else came at 115200 after the announcement
+        ser.baudrate = int(m[1])
+        ser.write(b"G")
+        _switched[id(ser)] = time.monotonic()
+        return True
+    if ln.startswith("ERROR frun_baud"):
+        ser.baudrate = BAUD             # the device went back and goes on at 115200
+        _switched.pop(id(ser), None)
+        return True
+    return False
+
+
+def _baud_watchdog(ser):
+    # 'G' lost: the device answers "ERROR frun_baud" at 115200 and goes on there, which reads as
+    # garbage at the fast speed. No readable line within BAUD_ACK_S of the switch -> go back too.
+    t = _switched.get(id(ser))
+    if t is not None and time.monotonic() - t > BAUD_ACK_S:
+        del _switched[id(ser)]
+        _partial.pop(id(ser), None)
+        ser.baudrate = BAUD
+
+
+def _baud_back(ser):
+    _switched.pop(id(ser), None)
+    if ser.baudrate != BAUD:
+        time.sleep(0.005)               # the device switches right after flushing its last line
+        ser.baudrate = BAUD
+
+
+def frun_baud_ok(ser, baud=FAST_BAUD):
+    """Whether the firmware takes the reply-baud option at `baud`: a frun with period 0 is refused
+    while its arguments are parsed and echoes them, `baud=` included; firmware without the
+    option ignores the token (and answers BAD COMMAND to the leftover). The firmware takes
+    115200 … MAX_REPLY_BAUD."""
+    if not BAUD <= baud <= MAX_REPLY_BAUD:
+        return False
+    wake(ser)
+    flush_input(ser)
+    ser.write(f"frun,0,2,0,0,1,0,0,{baud}\n".encode("ascii"))
+    deadline, ok = time.monotonic() + 1.0, False
     while time.monotonic() < deadline:
         ln = _readline(ser)
-        if ln:
-            lines.append(ln)
-            if done(ln):
-                return lines
-    raise AmbitError(f"timeout after {timeout:.0f} s; last lines: {lines[-3:]}")
+        if ln.startswith("ERROR frun"):
+            ok = f"baud={baud}" in ln
+    flush_input(ser)
+    return ok
 
 
 def upload_table(ser, levels):
@@ -236,23 +338,28 @@ def parse_block(lines):
     return head, cols
 
 
-def frun_command(period_us, slots=2, wdelay_us=0, persist=False, repeats=None, out=None, farred=None):
-    """The frun line. Without repeats/out/farred it is the original call (and gets the original
+def frun_command(period_us, slots=2, wdelay_us=0, persist=False, repeats=None, out=None, farred=None,
+                 baud=None):
+    """The frun line. Without repeats/out/farred/baud it is the original call (and gets the original
     reply); an option left at None between given ones is sent empty (= its default)."""
     args = [period_us, slots, wdelay_us, int(bool(persist))]
-    opts = [repeats, out, None if farred is None else int(bool(farred))]
+    opts = [repeats, out, None if farred is None else int(bool(farred)),
+            None if baud in (None, BAUD) else int(baud)]
     while opts and opts[-1] is None:
         opts.pop()
     return "frun," + ",".join(str(a) for a in args + ["" if o is None else o for o in opts]) + "\n"
 
 
 def run_table(ser, period_us, n, slots=2, wdelay_us=0, persist=False, repeats=None, out=None,
-              farred=None, stop_after_s=None, on_row=None, should_stop=None, keep_rows=True):
-    """Play the uploaded table (n levels) and read the result back (≈ 70 bytes per sample at 115200).
+              farred=None, stop_after_s=None, on_row=None, should_stop=None, keep_rows=True, baud=None,
+              wake_first=True):
+    """Play the uploaded table (n levels) and read the result back (≈ 70 bytes per sample).
 
     repeats: plays of the table (None/1 = once; 0 = until stopped: give stop_after_s or on_row).
     out: OUT_STORE (rows after the run, ≤ 1999 samples), OUT_STREAM (a row per sample as it is
     acquired), OUT_AVERAGE (count and sums per table position). farred: far-red slots on (slots 3).
+    baud: reply speed (None = 115200; FAST_BAUD needs a firmware that has it, frun_baud_ok()).
+    wake_first=False skips the `hello` round trip (back-to-back runs on a device known to be awake).
     stop_after_s: stop the run after that many seconds (what was acquired is kept).
     on_row(dict): a stream calls it with each sample as it arrives; returning True stops the run.
     should_stop(): checked between lines (≤ 0.2 s apart); True stops the run.
@@ -264,60 +371,69 @@ def run_table(ser, period_us, n, slots=2, wdelay_us=0, persist=False, repeats=No
     A stored or averaged reply that lost a row in transfer is re-read with fdump."""
     reps = 1 if repeats is None else repeats
     total = n * reps if reps else int(1e6 * (stop_after_s or 3600) / period_us) + 1
-    timeout = total * period_us / 1e6 + total * 70 / (BAUD / 10) + 20
+    timeout = total * period_us / 1e6 + total * 90 / ((baud or BAUD) / 10) + 20
     streaming = out == OUT_STREAM
     idle = 5 + 3 * period_us / 1e6
-    wake(ser)
+    if wake_first:
+        wake(ser)
     flush_input(ser)
-    ser.write(frun_command(period_us, slots, wdelay_us, persist, repeats, out, farred).encode("ascii"))
+    ser.write(frun_command(period_us, slots, wdelay_us, persist, repeats, out, farred, baud).encode("ascii"))
     t0 = time.monotonic()
     lines, header, stop, last_stop, summary, interrupted = [], None, False, None, False, False
+    replied = False
     deadline = t0 + (idle + 10 if streaming else timeout)
-    while time.monotonic() < deadline:
-        try:
-            now = time.monotonic()
-            stop = (stop or (stop_after_s is not None and now - t0 > stop_after_s)
-                    or bool(should_stop and should_stop()))
-            if stop and not summary and (not streaming and not lines or
-                                         streaming and (last_stop is None or now - last_stop > 0.1)):
-                ser.write(b"\n")        # the abort byte: until the reply starts (stream: every 0.1 s)
-                last_stop = now
-            ln = _readline(ser)
-            if not ln:
-                continue
-            if streaming:
-                deadline = time.monotonic() + idle
-            if ln.startswith("ERROR"):
-                raise AmbitError(ln)
-            row = header is not None and not summary and ROW_RE.fullmatch(ln)
-            if keep_rows or not row:
-                lines.append(ln)
-            if ln.startswith("frun:"):
-                summary = True
-            elif ln.startswith("idx,"):
-                header = ln.split(",")
-            elif row:
-                vals = ln.split(",")
-                if len(vals) != len(header):
-                    if not keep_rows:
-                        lines.append(ln)        # counted as a broken line by parse_block
-                elif on_row and on_row(dict(zip(header, map(int, vals)))):
-                    stop = True
-            if ln == "frun end":
-                break
-        except KeyboardInterrupt:
-            if interrupted:
-                raise
-            stop = interrupted = True
-    else:
-        raise AmbitError(f"no 'frun end' within {timeout:.0f} s ({len(lines)} lines)" if not streaming
-                         else f"stream silent for {idle:.0f} s ({len(lines)} lines kept)")
+    try:
+        while time.monotonic() < deadline:
+            try:
+                now = time.monotonic()
+                stop = (stop or (stop_after_s is not None and now - t0 > stop_after_s)
+                        or bool(should_stop and should_stop()))
+                if stop and not summary and (not streaming and not replied or
+                                             streaming and (last_stop is None or now - last_stop > 0.1)):
+                    ser.write(b"\n")    # the abort byte: until the reply starts (stream: every 0.1 s)
+                    last_stop = now
+                ln = _readline(ser)
+                if not ln:
+                    continue
+                replied = True
+                if streaming:
+                    deadline = time.monotonic() + idle
+                if _follow_baud(ser, ln):
+                    continue
+                if ln.startswith("ERROR"):
+                    raise AmbitError(ln)
+                row = header is not None and not summary and ROW_RE.fullmatch(ln)
+                if keep_rows or not row:
+                    lines.append(ln)
+                if ln.startswith("frun:"):
+                    summary = True
+                elif ln.startswith("idx,"):
+                    header = ln.split(",")
+                elif row:
+                    vals = ln.split(",")
+                    if len(vals) != len(header):
+                        if not keep_rows:
+                            lines.append(ln)    # counted as a broken line by parse_block
+                    elif on_row and on_row(dict(zip(header, map(int, vals)))):
+                        stop = True
+                if ln == "frun end":
+                    break
+            except KeyboardInterrupt:
+                if interrupted:
+                    raise
+                stop = interrupted = True
+        else:
+            raise AmbitError(f"no 'frun end' within {timeout:.0f} s ({len(lines)} lines)" if not streaming
+                             else f"stream silent for {idle:.0f} s ({len(lines)} lines kept)")
+    finally:
+        _baud_back(ser)
     head, cols = parse_block(lines)
     head["interrupted"] = interrupted
     head["host_stopped"] = stop
     head["reread"] = 0
+    head["baud"] = baud or BAUD
     while not streaming and head["reread"] < 2 and not _complete(head, cols):
-        head2, cols2 = fdump(ser)
+        head2, cols2 = fdump(ser, baud)
         head2.update(reread=head["reread"] + 1, host_stopped=stop)
         head, cols = head2, cols2
     head["host_s"] = time.monotonic() - t0
@@ -335,12 +451,13 @@ def _complete(head, cols):
 FLOOR_RE = re.compile(r"ERROR frun -20 floor_us=(\d+)")
 
 
-def query_floor(ser, slots=2, wdelay_us=0, repeats=1, out=OUT_STORE, farred=False):
+def query_floor(ser, slots=2, wdelay_us=0, repeats=1, out=OUT_STORE, farred=False, baud=None):
     """Shortest period the firmware accepts for these options with the uploaded table (it asks
-    for 750 µs and reads floor_us from the refusal; 750 if accepted, and that run then plays)."""
+    for 750 µs and reads floor_us from the refusal; 750 if accepted, and that run then plays).
+    A stream's floor depends on the reply baud (its rows must fit the period)."""
     wake(ser)
     flush_input(ser)
-    ser.write(frun_command(MIN_PERIOD_US, slots, wdelay_us, False, repeats, out, farred).encode("ascii"))
+    ser.write(frun_command(MIN_PERIOD_US, slots, wdelay_us, False, repeats, out, farred, baud).encode("ascii"))
     last = _collect(ser, lambda l: l == "frun end" or l.startswith("ERROR"), 60)[-1]
     m = FLOOR_RE.match(last)
     if m:
@@ -359,23 +476,32 @@ def average_means(cols):
     return out
 
 
-def fdump(ser):
-    """Print the last run's block again (if a transfer was lost). A stream's rows are not kept:
-    only its summary comes back."""
+def fdump(ser, baud=None):
+    """Print the last run's block again (if a transfer was lost), at `baud` (None = 115200). A
+    stream's rows are not kept: only its summary comes back."""
     wake(ser)
     flush_input(ser)
-    ser.write(b"fdump\n")
+    ser.write(b"fdump\n" if baud in (None, BAUD) else f"fdump,{int(baud)}\n".encode("ascii"))
     return parse_block(_collect(ser, lambda l: l == "frun end", 60))
 
 
-def abort(ser, wait_s=5.0):
-    """Stop a run started elsewhere: send '\\n' (ignored by the console) until the reply begins."""
+def abort(ser, wait_s=5.0, baud=FAST_BAUD):
+    """Stop a run started elsewhere: send '\\n' (ignored by the console; any byte at any speed
+    aborts) until the reply begins, listening at 115200 and then at `baud` (a fast-baud reply)."""
     deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        ser.write(b"\n")
-        if ser.readline().startswith(b"frun"):
-            return True
-    return False
+    try:
+        for b in (BAUD, baud):
+            ser.baudrate = b
+            half = min(deadline, time.monotonic() + wait_s / 2)
+            while time.monotonic() < half:
+                ser.write(b"\n")
+                if ser.readline().startswith(b"frun"):
+                    return True
+        return False
+    finally:
+        time.sleep(0.3)                 # let the summary finish; the device returns to 115200
+        ser.baudrate = BAUD
+        flush_input(ser)
 
 
 # ── run container ──────────────────────────────────────────────────────────────────────────
@@ -400,7 +526,9 @@ class Run:
         return 1e6 / self.period_us
 
     @property
-    def t(self):                # edge times [s] on the fixed grid
+    def t(self):                # edge times [s] on the fixed grid (t_us: repeats across stored runs)
+        if "t_us" in self.cols:
+            return self.cols["t_us"] / 1e6
         return (np.arange(len(self.act)) * self.period_us + self.cols.get("late_us", 0)) / 1e6
 
     @property
@@ -435,23 +563,28 @@ class Run:
 
     def skip(self, k):
         """The run without its first k samples (e.g. settle periods); the time axis restarts at 0."""
-        return Run(self.name, self.levels[k:], self.period_us, self.head,
-                   {c: v[k:] for c, v in self.cols.items()}, self.meta)
+        cols = {c: v[k:] for c, v in self.cols.items()}
+        if "t_us" in cols and len(cols["t_us"]):
+            cols["t_us"] = cols["t_us"] - k * self.period_us
+        return Run(self.name, self.levels[k:], self.period_us, self.head, cols, self.meta)
 
 
 # ── session ────────────────────────────────────────────────────────────────────────────────
 class Ambit:
     """One connected AMBIT and the runs measured on it in this session."""
 
-    def __init__(self, ser, hello, save_dir=None):
+    def __init__(self, ser, hello, save_dir=None, baud=None):
         self.ser = ser
         self.name = hello["name"]
         self.fw = hello["fw"]
         self.save_dir = Path(save_dir) if save_dir else None
+        self.baud = baud                # reply speed of frun / fdump (None = 115200)
         self.runs = {}
+        self.repeated = {}              # name -> Repeats (repeat())
 
     def __repr__(self):
-        return f"Ambit({self.name!r} on {self.ser.port}, FW {self.fw}, {len(self.runs)} runs)"
+        return (f"Ambit({self.name!r} on {self.ser.port}, FW {self.fw}, replies at {self.baud or BAUD} baud, "
+                f"{len(self.runs)} runs)")
 
     def __enter__(self):
         return self
@@ -476,7 +609,8 @@ class Ambit:
             slots = 3
         lv = upload_table(self.ser, np.asarray(levels))
         head, cols = run_table(self.ser, period_us, len(lv), slots=slots, persist=persist, repeats=repeats,
-                               out=out, farred=farred, stop_after_s=stop_after_s, on_row=on_row)
+                               out=out, farred=farred, stop_after_s=stop_after_s, on_row=on_row,
+                               baud=self.baud)
         reps = 1 if repeats is None else repeats
         expect = len(lv) * reps if reps else head["got"]
         if out == OUT_AVERAGE:
@@ -522,9 +656,10 @@ class Ambit:
         run_table(self.ser, 1000, 1)
 
     def floor(self, levels, slots=2, repeats=1, out=OUT_STORE, farred=False, wdelay_us=0):
-        """Shortest sample period [µs] the firmware accepts for `levels` with these options."""
+        """Shortest sample period [µs] the firmware accepts for `levels` with these options (a
+        stream's floor at this session's reply baud)."""
         upload_table(self.ser, np.asarray(levels))
-        return query_floor(self.ser, 3 if farred else slots, wdelay_us, repeats, out, farred)
+        return query_floor(self.ser, 3 if farred else slots, wdelay_us, repeats, out, farred, self.baud)
 
     def stream_floor(self, slots=2, farred=False):
         """Shortest sample period [µs] of an open-ended stream: enough for any stream with these
@@ -535,29 +670,101 @@ class Ambit:
                farred=False, **meta):
         """Play `levels` over and over as a stream (no sample limit) and return the Run of every sample.
 
-        The rows are read in a background thread; on_update(run_so_far) is called from this thread
-        every `every_s` seconds and once at the end (live plots: LiveModulationPlot).
-        duration_s: whole tables for at least that long, then the run ends by itself (rc 0).
-        None: until the kernel is interrupted (■ / Ctrl+C), which stops the run on the device
-        (rc −24) and keeps everything acquired. farred needs slots 3 (raised if given as 2).
-        The Run is kept in self.runs (and saved if save_dir is set)."""
+        on_update(run_so_far) is called every `every_s` seconds and once at the end (live plots:
+        LiveModulationPlot). duration_s: whole tables for at least that long, then the run ends by
+        itself (rc 0). None: until the kernel is interrupted (■ / Ctrl+C), which stops the run on
+        the device (rc −24) and keeps everything acquired. farred needs slots 3 (raised if given
+        as 2). Kept in self.runs (and saved if save_dir is set). repeat() is the general form."""
         period_us = int(period_us)
+        n = len(np.asarray(levels))
+        repeats = 0 if duration_s is None else max(1, math.ceil(duration_s * 1e6 / (n * period_us)))
+        rep = self.repeat(name, levels, period_us, repeats, on_update=on_update, every_s=every_s, slots=slots,
+                          farred=farred, how="stream", **meta)
+        return rep.run
+
+    def repeat(self, name, levels, period_us, repeats=1, on_update=None, every_s=1.0, slots=2, farred=False,
+               persist=False, how="auto", report=True, **meta):
+        """Play the table `repeats` times back to back (0 = until the kernel is interrupted: ■ /
+        Ctrl+C) and return a Repeats: every sample, one Run per repetition, their mean.
+
+        how="auto" picks the way with the smallest gaps between repetitions:
+          - n·repeats ≤ 1999: ONE stored run (gapless, any period down to 750 µs);
+          - else, a period at or above the stream floor (stream_floor(): 1.5 ms at 2 Mbaud,
+            8.3 ms at 115200): ONE stream — gapless, no length limit;
+          - else, stored runs of as many whole tables as fit in 1999 samples, back to back: gapless
+            inside each run; between runs the actinic stays at the table's last level (persist)
+            while the rows come back (0.6 s for 1999 rows at 2 Mbaud) and the next run starts.
+            Repeats.gaps_s gives each gap (host clock, ± a few ms).
+        how="stream" / "store" force a way. on_update(Repeats so far) is called every `every_s`
+        seconds (stored runs: when a new one has come back) and once at the end (LiveRepeatPlot,
+        LiveModulationPlot); the runs are read in a background thread, so drawing never delays
+        the next repetition. persist: leave the actinic at the last level after the last
+        repetition (an interrupted run always goes dark). report=False: no summary line (warnings
+        still print). Kept in self.repeated[name], its whole
+        record in self.runs[name] (saved if save_dir is set)."""
+        period_us = int(period_us)
+        if not MIN_PERIOD_US <= period_us <= MAX_PERIOD_US:
+            raise ValueError(f"period {period_us} us outside {MIN_PERIOD_US}..{MAX_PERIOD_US} us")
+        if repeats < 0:
+            raise ValueError("repeats must be >= 0 (0 = until interrupted)")
         if farred and slots != 3:
             slots = 3
+        on_update = _guarded_view(on_update)
         lv = upload_table(self.ser, np.asarray(levels))
         n = len(lv)
-        repeats = 0 if duration_s is None else max(1, math.ceil(duration_s * 1e6 / (n * period_us)))
+        if how == "auto":
+            if repeats and n * repeats <= MAX_SAMPLES:
+                how = "store"
+            else:
+                floor = query_floor(self.ser, slots, 0, repeats, OUT_STREAM, farred, self.baud)
+                how = "stream" if period_us >= floor else "store"
+                if how == "store":
+                    print(f"{name}: {period_us} us per sample is below the stream floor ({floor} us at "
+                          f"{self.baud or BAUD} baud): stored runs of {max(1, MAX_SAMPLES // n)} tables, "
+                          f"with a gap between runs")
+        if how == "stream":
+            rep = self._repeat_stream(name, lv, period_us, repeats, on_update, every_s, slots, farred, persist,
+                                      meta)
+        elif how == "store":
+            rep = self._repeat_store(name, lv, period_us, repeats, on_update, every_s, slots, farred, persist,
+                                     meta)
+        else:
+            raise ValueError(f"how must be 'auto', 'stream' or 'store', not {how!r}")
+        if on_update:
+            on_update(rep)
+        self._report(rep, farred, report)
+        self.repeated[name] = rep
+        self.runs[name] = rep.run
+        if self.save_dir:
+            self.save(rep.run)
+        return rep
+
+    def run(self, plan, live=True, every_s=1.0, persist=False):
+        """Play a plan (plan_square / plan_sine / plan_multisine / plan_chirp: a Repeats with
+        rep.plan; plan_sweep: a SweepResult) with a live view; analyse(result) gives gain and
+        phase. REPEAT 0 runs until you interrupt the kernel (■ / Ctrl+C). See run_plan()."""
+        return run_plan(self, plan, live, every_s, persist)
+
+    def _repeat_stream(self, name, lv, period_us, repeats, on_update, every_s, slots, farred, persist, meta):
+        n = len(lv)
         buf, stop, res = _RowBuffer(), threading.Event(), {}
 
         def reader():
             try:
-                res["head"], _ = run_table(self.ser, period_us, n, slots=slots, repeats=repeats,
+                res["head"], _ = run_table(self.ser, period_us, n, slots=slots, persist=persist, repeats=repeats,
                                            out=OUT_STREAM, farred=bool(farred) or None, on_row=buf.add,
-                                           should_stop=stop.is_set, keep_rows=False)
+                                           should_stop=stop.is_set, keep_rows=False, baud=self.baud)
             except BaseException as e:      # re-raised in the caller's thread
                 res["error"] = e
 
-        th = threading.Thread(target=reader, name=f"ambit-stream-{name}", daemon=True)
+        def snapshot(head):
+            cols = buf.cols()
+            if cols is None:
+                return None
+            cols["t_us"] = cols["idx"] * period_us + cols["late_us"]
+            return Repeats(name, lv, period_us, cols, head, dict(meta), how="stream", planned=repeats)
+
+        th = threading.Thread(target=reader, name=f"ambit-repeat-{name}", daemon=True)
         th.start()
         interrupted = False
         try:
@@ -565,9 +772,9 @@ class Ambit:
             while th.is_alive():
                 time.sleep(0.05)            # interruptible, unlike a join on Windows
                 if on_update and time.monotonic() >= due:
-                    run = buf.run(name, lv, period_us, {}, meta)
-                    if run is not None:
-                        on_update(run)
+                    rep = snapshot({})
+                    if rep is not None:
+                        on_update(rep)
                     # a steady cadence; a redraw slower than every_s just runs back to back
                     due = max(due + every_s, time.monotonic() + 0.05)
         except KeyboardInterrupt:
@@ -581,41 +788,142 @@ class Ambit:
             raise res["error"]
         head = res["head"]
         head["interrupted"] = interrupted or head.get("interrupted", False)
-        run = buf.run(name, lv, period_us, head, meta)
-        if run is None:
+        rep = snapshot(head)
+        if rep is None:
             raise AmbitError(f"{name}: no sample arrived (rc={head.get('rc')})")
-        if on_update:
-            on_update(run)
-        expect = n * repeats if repeats else head["got"]
-        stopped = head["rc"] == -24 and (head["interrupted"] or head.get("host_stopped"))
-        if (head["rc"] != 0 and not stopped) or (head["got"] != expect and not stopped):
-            print(f"WARNING {name}: rc={head['rc']} got {head['got']}/{expect}")
-        if head.get("bad_lines") or len(run.act) != head["got"]:
-            print(f"WARNING {name}: {len(run.act)} rows for {head['got']} samples "
-                  f"({head.get('bad_lines')} broken lines)")
-        if not np.array_equal(run.cols["act_mA"], actual_ma(run.levels)):
-            print(f"WARNING {name}: act_mA differs from the table")
-        how = "interrupted" if head["interrupted"] else ("stopped" if stopped else "complete")
-        print(f"{name:14s} n={head['got']:6d} @ {run.fs:7.1f} Hz ({head['got'] * run.T:7.1f} s, {how})  "
-              f"writes={head['writes']} ({head['write_min_us']}-{head['write_max_us']} us)  "
-              f"guard_late={head['guard_late']}  max_late={head['max_late_us']} us  "
-              f"rows {head['sink_max_us']} us of {head['sink_us']} us budget"
-              + (f"  far-red x{head['fr_reps']} on {100 * head['fr_on']:.1f} %" if farred else ""))
-        self.runs[name] = run
-        if self.save_dir:
-            self.save(run)
-        return run
+        return rep
+
+    def _repeat_store(self, name, lv, period_us, repeats, on_update, every_s, slots, farred, persist, meta):
+        # The runs go back to back in a worker thread; this thread only draws (on_update), so a slow
+        # redraw never widens the gap between runs. Ctrl+C here stops the worker, which aborts the
+        # run in progress (its samples so far are kept).
+        n = len(lv)
+        per_run = max(1, MAX_SAMPLES // n)
+        st = {"chunks": [], "starts": [], "heads": [], "done": 0}
+        lock, stop, res = threading.Lock(), threading.Event(), {}
+
+        def worker():
+            try:
+                while not stop.is_set() and (repeats == 0 or st["done"] < repeats):
+                    k = per_run if repeats == 0 else min(per_run, repeats - st["done"])
+                    last = repeats != 0 and st["done"] + k == repeats
+                    t_cmd = time.monotonic()
+                    head, cols = run_table(self.ser, period_us, n, slots=slots, persist=persist or not last,
+                                           repeats=k, out=OUT_STORE, farred=bool(farred) or None, baud=self.baud,
+                                           should_stop=stop.is_set, wake_first=not st["heads"])
+                    got = len(cols.get("idx", ()))
+                    with lock:
+                        st["heads"].append(head)
+                        if got:
+                            st["starts"].append(t_cmd)
+                            st["chunks"].append(cols)
+                        st["done"] += got // n
+                    if head["rc"] != 0 or got < n * k:
+                        break
+            except BaseException as e:      # re-raised in the caller's thread
+                res["error"] = e
+
+        def snapshot():
+            with lock:
+                if not st["chunks"]:
+                    return None
+                return _store_repeats(name, lv, period_us, list(st["chunks"]), list(st["starts"]),
+                                      list(st["heads"]), dict(meta), repeats)
+
+        th = threading.Thread(target=worker, name=f"ambit-repeat-{name}", daemon=True)
+        th.start()
+        interrupted, drawn = False, 0
+        try:
+            due = time.monotonic() + every_s
+            while th.is_alive():
+                time.sleep(0.05)            # interruptible, unlike a join on Windows
+                if on_update and time.monotonic() >= due and len(st["chunks"]) > drawn:
+                    drawn = len(st["chunks"])
+                    rep = snapshot()
+                    if rep is not None:
+                        on_update(rep)
+                    due = time.monotonic() + every_s
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            stop.set()                      # whatever happened here, the device must stop
+            th.join(timeout=60)
+        if th.is_alive():
+            raise AmbitError("the run did not end within 60 s of the stop; try amb.abort()")
+        if "error" in res:
+            raise res["error"]
+        heads = st["heads"]
+        # A clean persisted run left the light on (an aborted or failed one always goes dark): switch
+        # it off unless the caller asked for persist and every repetition played.
+        left_on = bool(heads) and heads[-1].get("persist") == 1 and heads[-1]["rc"] == 0
+        if left_on and (interrupted or not persist or (repeats and st["done"] < repeats)):
+            self.lights_off()
+        rep = snapshot()
+        if rep is None:
+            raise AmbitError(f"{name}: no sample arrived (rc={heads[-1]['rc'] if heads else None})")
+        rep.head["interrupted"] = interrupted
+        return rep
+
+    def _report(self, rep, farred, summary=True):
+        h = rep.head
+        how = ("interrupted" if h.get("interrupted") else
+               "stopped" if h.get("rc") == -24 else "complete" if h.get("rc") == 0 else f"rc {h.get('rc')}")
+        planned = rep.planned or "open"
+        if rep.how == "stream":
+            seq = {2: "sleeps", 1: "WFI"}.get(h.get("quiet"), "busy")
+            way = (f"stream, gapless, rows {h.get('sink_max_us')} us of {h.get('sink_us')} us budget, "
+                   f"sequence {seq}")
+        elif len(rep.gaps_s):
+            way = (f"{len(rep.gaps_s) + 1} stored runs, gaps {1e3 * np.median(rep.gaps_s):.0f} ms median "
+                   f"({1e3 * np.max(rep.gaps_s):.0f} ms max)")
+        else:
+            way = "one stored run, gapless"
+        if summary:
+            print(f"{rep.name:14s} {rep.count} x {rep.n} samples (of {planned}) @ {1e6 / rep.period_us:7.1f} Hz, "
+                  f"{rep.t_end_s:.1f} s, {how}; {way}; writes={h.get('writes')} "
+                  f"({h.get('write_min_us')}-{h.get('write_max_us')} us) guard_late={h.get('guard_late')} "
+                  f"max_late={h.get('max_late_us')} us"
+                  + (f"  far-red x{h['fr_reps']} on {100 * h['fr_on']:.1f} %" if farred and "fr_reps" in h else ""))
+        got, rows = h.get("got_total", h.get("got")), len(rep.cols["idx"])
+        if rep.lost or rep.dropped:
+            print(f"WARNING {rep.name}: {rep.lost} of {got} samples lost in transfer ({h.get('bad_lines') or 0} "
+                  f"broken lines); the {len(rep.dropped)} repetition(s) they touched are left out, "
+                  f"{rep.count} whole ones kept")
+        elif got is not None and rows != got:
+            print(f"WARNING {rep.name}: {rows} rows for {got} samples")
+        if not np.array_equal(rep.cols["act_mA"], actual_ma(rep.levels[rep.cols["idx"] % rep.n])):
+            print(f"WARNING {rep.name}: act_mA differs from the table")
+        if h.get("rc") not in (0, -24):
+            print(f"WARNING {rep.name}: rc={h.get('rc')}")
 
     def fdump(self):
-        return fdump(self.ser)
+        return fdump(self.ser, self.baud)
 
     def abort(self, wait_s=5.0):
-        return abort(self.ser, wait_s)
+        return abort(self.ser, wait_s, self.baud or BAUD)
+
+
+def _guarded_view(on_update):
+    """on_update that cannot end a measurement: its first error is reported and the view stops
+    (the run goes on, and the interrupt key still works: KeyboardInterrupt is not caught)."""
+    if on_update is None:
+        return None
+    dead = []
+
+    def call(rep):
+        if dead:
+            return
+        try:
+            on_update(rep)
+        except Exception as e:      # noqa: BLE001 — a plotting error must not cost the measurement
+            dead.append(e)
+            print(f"WARNING live view stopped ({type(e).__name__}: {e}); the measurement goes on")
+    return call
 
 
 class _RowBuffer:
     """Streamed rows as a growing int64 array: filled by the reader thread (add, as on_row), read
-    by the caller's thread (run). Rows below n never change once written and a full array is
+    by the caller's thread (cols). Rows below n never change once written and a full array is
     replaced, not resized, so a view handed out stays valid while the stream goes on."""
 
     def __init__(self, cap=8192):
@@ -633,182 +941,228 @@ class _RowBuffer:
             self.n += 1
         return False                        # on_row: never asks to stop
 
-    def run(self, name, lv, period_us, head, meta):
+    def cols(self):
         with self._lock:
             if not self.n:
                 return None
             a = self._a[:self.n]
-        cols = {h: a[:, i] for i, h in enumerate(self.header)}
-        return Run(name, lv[cols["idx"] % len(lv)], period_us, head, cols, meta)
+        return {h: a[:, i] for i, h in enumerate(self.header)}
 
 
-def connect(port=None, save_dir=None):
-    """Open the AMBIT on `port` (None: probe every serial port with `hello`)."""
-    ser, hello = find_ambit(port)
-    amb = Ambit(ser, hello, save_dir)
-    print(f"Connected to AMBIT '{amb.name}' on {ser.port}, firmware {amb.fw}")
-    return amb
+def _store_repeats(name, lv, period_us, chunks, starts, heads, meta, planned):
+    """Stored runs (each whole tables, idx from 0) -> one Repeats: idx made global, t_us from each
+    run's start on the host clock (the device restarts its grid every run)."""
+    n = len(lv)
+    cols, t_us, gaps, k0 = {}, [], [], 0
+    for i, (c, t0) in enumerate(zip(chunks, starts)):
+        m = len(c["idx"])
+        off = (t0 - starts[0]) * 1e6
+        if i:
+            gaps.append((t0 - starts[i - 1]) - len(chunks[i - 1]["idx"]) * period_us / 1e6)
+        t_us.append(off + c["idx"] * period_us + c["late_us"])
+        for key, v in c.items():
+            cols.setdefault(key, []).append(v + k0 if key == "idx" else v)
+        # whole tables, from the run's own count: a row lost at a run's end must not shift the next
+        k0 += -(-max(m, int(c["idx"][-1]) + 1) // n) * n if m else 0
+    cols = {key: np.concatenate(v) for key, v in cols.items()}
+    cols["t_us"] = np.rint(np.concatenate(t_us)).astype(np.int64)
+    head = dict(heads[-1])
+    for key in ("writes", "guard_late", "write_errors"):
+        head[key] = sum(h.get(key, 0) for h in heads)
+    for key in ("max_late_us", "write_max_us"):
+        head[key] = max(h.get(key, 0) for h in heads)
+    head["write_min_us"] = min(h.get("write_min_us", 0) for h in heads)
+    head["got_total"] = sum(h.get("got", 0) for h in heads)
+    head["bad_lines"] = sum(h.get("bad_lines", 0) for h in heads)
+    return Repeats(name, lv, period_us, cols, head, dict(meta), how="store", planned=planned,
+                   gaps_s=np.array(gaps))
 
 
-# ── sampling plans ─────────────────────────────────────────────────────────────────────────
-def _spp_bounds(freq):
-    # Samples per sine period allowed by the sample-period limits alone (750 µs .. 60 s).
-    spp_max = math.floor(1e6 / (freq * MIN_PERIOD_US) + 1e-9)
-    spp_min = max(2, math.ceil(1e6 / (freq * MAX_PERIOD_US) - 1e-9))
-    return spp_min, spp_max
+# ── repeated tables ────────────────────────────────────────────────────────────────────────
+def _whole_repetitions(cols, levels):
+    """The rows a Repeats can fold: whole repetitions (plus the one in progress at the end), so
+    row r·n + j is position j of the table everywhere downstream (mean, stack, rep).
+
+    The device sends every row in order, but on Windows the USB-serial driver (CH9102 at 2 Mbaud)
+    now and then mangles ≈ 0.1 s of a stream when the PC is busy (bench 2026-12-11: one burst in
+    5 min, ≈ 90 rows lost, chunks handed over out of order) — a lost row would otherwise shift
+    every later row against the table. Rows whose act_mA is not the table's at their idx, whose
+    idx does not sit between its neighbours' (pieces of broken rows glued together), or that come
+    after a later row are dropped; every repetition touched by a hole, on either side of it, is
+    left out (the row before a hole can be a glued row with the right number of fields). Returns
+    (cols, samples lost, repetitions left out: their numbers in the run)."""
+    idx = cols.get("idx")
+    n = len(levels)
+    if idx is None or not len(idx):
+        return cols, 0, []
+    idx = np.asarray(idx, dtype=np.int64)
+    act_ok = cols["act_mA"] == actual_ma(levels[np.maximum(idx, 0) % n])
+    if act_ok.mean() < 0.99:        # the light did not follow the table (Ambit._report warns): that is
+        act_ok[:] = True            # not a transfer fault, and no reason to drop rows
+    sane = (idx >= 0) & act_ok
+    prev = np.r_[np.int64(-1), idx[:-1]]
+    nxt = np.r_[idx[1:], np.iinfo(np.int64).max]
+    sane &= (idx > prev) & (idx < nxt)
+    if sane.all() and idx[0] == 0 and idx[-1] == len(idx) - 1:
+        return cols, 0, []                               # the usual case: every row, in order
+    keep = np.nonzero(sane)[0]
+    # the USB driver can also hand over a burst of chunks out of order (rows from ≈ 20 back, whole
+    # and in sequence among themselves): only rows past every row before them are kept
+    ki = idx[keep]
+    keep = keep[ki > np.r_[np.int64(-1), np.maximum.accumulate(ki)[:-1]]]
+    ki = idx[keep]
+    rep_of = ki // n
+    bad = set()
+    for i in np.nonzero(np.diff(ki) != 1)[0]:
+        bad.update(range(int(rep_of[i]), int(rep_of[i + 1]) + 1))
+    if len(ki) and ki[0] % n:
+        bad.add(int(rep_of[0]))                          # began mid-repetition: its start is lost
+    if bad:
+        keep = keep[~np.isin(rep_of, sorted(bad))]
+    lost = int(ki[-1] + 1 - len(ki)) if len(ki) else len(idx)
+    return {c: v[keep] for c, v in cols.items()}, lost, sorted(bad)
 
 
-@dataclass
-class SinePlan:
-    f: float            # sine frequency played [Hz]: the request, unless `note` says otherwise
-    period_us: int      # sample period
-    n: int              # samples in the run
-    spp: float          # samples per sine period
-    note: str = ""
+class Repeats:
+    """A table played back to back (Ambit.repeat). cols holds the samples in order (idx = global
+    sample index, t_us = time from the first edge), in whole repetitions: one that lost a sample in
+    transfer is left out (lost, dropped), so row r·n + j is always position j of the table.
+
+    run        every sample as one Run (time axis t_us; across stored runs it includes the gaps)
+    count      complete repetitions
+    rep(r)     repetition r as a Run (r < 0 from the end), time from its first edge
+    mean()     per-position mean over the complete repetitions (a Run one table long: floats)
+    stack(c)   (count, n) array of a column or of F / s630 / r630, one row per repetition
+    per_rep(f) [f(rep(r)) for every complete repetition]
+    gaps_s     gap before each stored run after the first (stream / one stored run: empty)"""
+
+    def __init__(self, name, levels, period_us, cols, head, meta, how, planned, gaps_s=None):
+        self.name, self.levels, self.period_us = name, np.asarray(levels), int(period_us)
+        self.head, self.meta, self.how, self.planned = head, meta, how, planned
+        self.cols, self.lost, self.dropped = _whole_repetitions(cols, self.levels)
+        self.gaps_s = np.empty(0) if gaps_s is None else np.asarray(gaps_s)
+        self.meta.update(n_table=self.n, how=how, planned_repeats=planned,
+                         gaps_s=[round(float(g), 4) for g in self.gaps_s],
+                         lost_samples=self.lost, dropped_repetitions=self.dropped)
+
+    def __repr__(self):
+        return (f"Repeats({self.name!r}: {self.count} x {self.n} samples @ {1e6 / self.period_us:g} Hz, "
+                f"{self.how}, {self.t_end_s:.1f} s)")
 
     @property
-    def fs(self):
-        return 1e6 / self.period_us
+    def n(self):
+        return len(self.levels)
 
     @property
-    def periods(self):
-        return self.n / self.spp
+    def count(self):
+        return len(self.cols["idx"]) // self.n
 
     @property
-    def duration_s(self):
-        return self.n * self.period_us / 1e6
+    def t_end_s(self):
+        return (float(self.cols["t_us"][-1]) + self.period_us) / 1e6 if len(self.cols["t_us"]) else 0.0
 
     @property
-    def zoh_gain(self):
-        # The light is the table held for one sample: its fundamental is sinc(1/spp) of the sine's.
-        return float(np.sinc(1 / self.spp))
+    def run(self):
+        k = len(self.cols["idx"])
+        return Run(self.name, self.levels[np.arange(k) % self.n], self.period_us, self.head, self.cols, self.meta)
 
-    @property
-    def max_periods(self):
-        # (most periods of this frequency in one run, at this many samples per period): at least
-        # MIN_SPP_SINE samples per period where the sampling limits allow it.
-        spp_min, spp_max = _spp_bounds(self.f)
-        spp = max(spp_min, min(MIN_SPP_SINE, spp_max))
-        return MAX_SAMPLES // spp, spp
+    def rep(self, r):
+        if not self.count:
+            raise ValueError("no complete repetition yet")
+        r = r % self.count if r < 0 else r
+        if r >= self.count:
+            raise IndexError(f"repetition {r} of {self.count}")
+        s = slice(r * self.n, (r + 1) * self.n)
+        cols = {c: v[s] for c, v in self.cols.items() if c != "t_us"}
+        cols["idx"] = np.arange(self.n)
+        return Run(f"{self.name}#{r}", self.levels, self.period_us, self.head, cols, dict(self.meta, rep=r))
 
-    def __str__(self):
-        most, at = self.max_periods
-        s = (f"sine {self.f:g} Hz: {self.spp:g} samples/period at {self.period_us} us "
-             f"({self.fs:g} Hz sampling), {self.periods:g} periods = {self.n} samples, "
-             f"{self.duration_s:g} s\n"
-             f"  light staircase fundamental x {self.zoh_gain:.4f}; this frequency allows up to "
-             f"{most} periods per run (at {at} samples/period)")
-        return s + (f"\n  note: {self.note}" if self.note else "")
-
-
-def sine_plan(freq, n_periods, fs="best"):
-    """Sample period and run length for `n_periods` of a `freq` Hz sine in one run.
-
-    fs="best" uses the whole sample budget: the most samples per sine period that still fit
-    n_periods periods into MAX_SAMPLES, at no more than 1333 Hz (MIN_PERIOD_US). It prefers an
-    integer-µs period that gives exactly `freq` with a whole number of samples per period, so every
-    period plays the same staircase and the record holds whole periods (no leakage). If none
-    exists within 10 % of the maximum, it keeps the maximum and moves the frequency onto the
-    integer-µs grid (≤ 0.07 %; see `note`).
-    fs=<Hz> uses that sampling frequency, rounded to an integer µs period. The run is the whole
-    number of samples nearest to n_periods periods.
-    """
-    if freq <= 0 or n_periods < 1:
-        raise ValueError("need freq > 0 and n_periods >= 1")
-    spp_min, spp_max = _spp_bounds(freq)
-    if spp_max < 2:
-        raise ValueError(f"{freq:g} Hz is above {1e6 / (2 * MIN_PERIOD_US):.0f} Hz, the Nyquist limit "
-                         f"of the fastest sampling ({1e6 / MIN_PERIOD_US:.0f} Hz)")
-    notes = []
-    if fs == "best":
-        hi = min(MAX_SAMPLES // n_periods, spp_max)
-        if hi < spp_min:
-            raise ValueError(_infeasible(freq, n_periods, spp_min))
-        for spp in range(hi, max(spp_min, math.ceil(0.9 * hi)) - 1, -1):
-            p = 1e6 / (freq * spp)
-            if abs(p - round(p)) < 1e-6:
-                plan = SinePlan(freq, int(round(p)), n_periods * spp, spp)
-                break
+    def stack(self, col):
+        """(count, n) array of a raw column, or of "F" / "s630" / "r630" / "act", one row per repetition."""
+        k = self.count * self.n
+        if col in ("F", "s630", "r630", "act"):
+            whole = Run(self.name, self.levels[np.arange(k) % self.n], self.period_us, self.head,
+                        {c: v[:k] for c, v in self.cols.items()}, self.meta)
+            y = getattr(whole, col)
         else:
-            p = int(round(1e6 / (freq * hi)))
-            f_grid = 1e6 / (hi * p)
-            dev = f_grid / freq - 1
-            plan = SinePlan(f_grid, p, n_periods * hi, hi,
-                            f"{freq:g} Hz has no integer-us period at {hi} samples/period; "
-                            f"playing {f_grid:.6g} Hz ({100 * dev:+.3f} %)" if abs(dev) >= 1e-5 else "")
-    else:
-        p = int(round(1e6 / fs))
-        if not MIN_PERIOD_US <= p <= MAX_PERIOD_US:
-            raise ValueError(f"sampling {fs:g} Hz outside {1e6 / MAX_PERIOD_US:.4g}..{1e6 / MIN_PERIOD_US:.0f} Hz")
-        spp = 1e6 / (freq * p)
-        if spp < 2:
-            raise ValueError(f"{freq:g} Hz is above the Nyquist limit ({0.5e6 / p:g} Hz) of {1e6 / p:g} Hz sampling")
-        n = int(round(n_periods * spp))
-        if n > MAX_SAMPLES:
-            raise ValueError(f"{n_periods} periods need {n} samples > {MAX_SAMPLES}: at {1e6 / p:g} Hz "
-                             f"sampling at most {int(MAX_SAMPLES // spp)} periods; lower the sampling "
-                             f"or the periods")
-        if abs(spp - round(spp)) > 1e-6:
-            notes.append(f"{spp:.4g} samples per period (not whole): periods play slightly different staircases")
-        if abs(n - n_periods * spp) > 1e-6:
-            notes.append(f"the run holds {n / spp:.4g} periods (not whole): expect a little leakage")
-        plan = SinePlan(freq, p, n, spp if abs(spp - round(spp)) > 1e-6 else int(round(spp)), "; ".join(notes))
-    if plan.spp < MIN_SPP_SINE:
-        extra = (f"only {plan.spp:g} samples per period: the light is a coarse staircase "
-                 f"(fundamental x {plan.zoh_gain:.3f}, images at {plan.fs:g} Hz +- {plan.f:g} Hz)")
-        plan.note = "; ".join(x for x in (plan.note, extra) if x)
-    return plan
+            y = self.cols[col][:k]
+        return np.asarray(y, dtype=float).reshape(self.count, self.n)
+
+    def mean(self):
+        """Mean over the complete repetitions, position by position (periodic averaging: noise
+        falls as 1/sqrt(count), drift slower than the table does not). A Run one table long."""
+        if not self.count:
+            raise ValueError("no complete repetition yet")
+        k = self.count * self.n
+        cols = {}
+        for c, v in self.cols.items():
+            if c in ("t_us",):
+                continue
+            a = v[:k].reshape(self.count, self.n)
+            if c == "idx":
+                cols[c] = np.arange(self.n)
+            elif c == "w_us":
+                cols[c] = np.median(a, axis=0)
+            elif c == "act_mA":
+                cols[c] = a[0]
+            else:
+                cols[c] = a.mean(axis=0)
+        return Run(f"{self.name} (mean of {self.count})", self.levels, self.period_us, self.head, cols,
+                   dict(self.meta, averaged_reps=self.count))
+
+    def per_rep(self, fn):
+        """[fn(rep(r)) for r in range(count)]: e.g. a lock-in per repetition, to watch drift."""
+        return [fn(self.rep(r)) for r in range(self.count)]
 
 
-def _infeasible(freq, n_periods, spp_min):
-    if spp_min > 2:     # too slow: the sample period would exceed 60 s
-        most = MAX_SAMPLES // spp_min
-        return (f"{n_periods} periods of {freq:g} Hz ({n_periods / freq / 3600:.3g} h) do not fit one run "
-                f"(≤ {MAX_SAMPLES} samples x 60 s = {MAX_SAMPLES * MAX_PERIOD_US / 3.6e9:.1f} h); at most "
-                f"{most} period(s) at {spp_min} samples/period; chain persisted runs for more")
-    return (f"{n_periods} periods need ≥ 2 samples each; at most {MAX_SAMPLES // 2} periods per run "
-            f"({MAX_SAMPLES // MIN_SPP_SINE} with ≥ {MIN_SPP_SINE} samples/period)")
+def link_ok(ser, baud):
+    """Whether a reply at `baud` gets through this bridge: an fdump at that speed (header and
+    "frun end" even with no run yet). If the bridge cannot do it, the device times out on the
+    handshake and goes back to 115200 by itself (≈ 2 s); the port is back at 115200 either way."""
+    wake(ser)
+    flush_input(ser)
+    ser.write(f"fdump,{int(baud)}\n".encode("ascii"))
+    try:
+        lines = _collect(ser, lambda l: l == "frun end", 4.0)
+        return any(l.startswith("frun:") for l in lines)
+    except AmbitError:
+        _drain_quiet(ser)               # the device sends its reply at 115200 instead (up to ~9 s)
+        return False
 
 
-def sweep_period(f, spp_choices=(32, 40, 25, 50, 20, 16, 64, 10, 8)):
-    """Integer µs sample period with an integer number of samples per modulation period."""
-    P = 1e6 / f
-    for spp in spp_choices:
-        if abs(P / spp - round(P / spp)) < 1e-9 and MIN_PERIOD_US <= P / spp <= MAX_PERIOD_US:
-            return int(round(P / spp)), spp
-    raise ValueError(f"no sample period for {f} Hz")
+def _drain_quiet(ser, quiet_s=0.5, max_s=30.0):
+    """Discard input until the line has been silent for quiet_s (at most max_s)."""
+    ser.baudrate = BAUD
+    end, last = time.monotonic() + max_s, time.monotonic()
+    while time.monotonic() < end and time.monotonic() - last < quiet_s:
+        if ser.read(max(1, ser.in_waiting)):
+            last = time.monotonic()
+    flush_input(ser)
 
 
-def stream_plan(f, floor_us, spp=None, wave="sine", max_spp=200):
-    """(samples per modulation period, sample period [µs], frequency played [Hz]) for streaming a
-    one-period table at f Hz: spp × sample period = one modulation period, sample period ≥ floor_us
-    (Ambit.stream_floor()).
-
-    spp=None: the most samples per period up to max_spp, preferring (down to 80 % of that) an
-    integer-µs sample period, which plays exactly f; otherwise f moves onto the µs grid (printed).
-    A sine needs ≥ MIN_SPP_SINE samples per period, a square ≥ 2."""
-    if f <= 0:
-        raise ValueError("need f > 0")
-    min_spp = MIN_SPP_SINE if wave == "sine" else 2
-    spp_max = int(1e6 / (f * floor_us) + 1e-9)
-    if spp is None:
-        if spp_max < min_spp:
-            raise ValueError(f"{f:g} Hz with >= {min_spp} samples per period needs <= {1e6 / (f * min_spp):.0f} us "
-                             f"per sample, but a stream needs >= {floor_us} us (fastest {wave}: "
-                             f"{1e6 / (min_spp * floor_us):.2f} Hz); use a stored or averaged run")
-        hi = min(spp_max, max_spp)
-        spp = next((k for k in range(hi, max(min_spp, math.ceil(0.8 * hi)) - 1, -1)
-                    if abs(1e6 / (f * k) - round(1e6 / (f * k))) < 1e-6), hi)
-    elif spp > spp_max:
-        raise ValueError(f"{spp} samples per period at {f:g} Hz need {1e6 / (f * spp):.0f} us per sample; "
-                         f"a stream needs >= {floor_us} us: at most {spp_max} samples per period")
-    period_us = int(round(1e6 / (f * spp)))
-    if period_us > MAX_PERIOD_US:
-        raise ValueError(f"{period_us} us per sample is above {MAX_PERIOD_US} us: fewer samples per period")
-    f_play = 1e6 / (spp * period_us)
-    if abs(f_play / f - 1) > 1e-9:
-        print(f"note: {f:g} Hz plays as {f_play:.9g} Hz ({spp} samples of {period_us} us: whole us)")
-    return spp, period_us, f_play
+def connect(port=None, save_dir=None, baud=FAST_BAUD):
+    """Open the AMBIT on `port` (None: probe every serial port with `hello`). Replies come at `baud`
+    if the firmware supports the fast reply baud (frun_baud_ok) and the bridge carries it
+    (link_ok; else 2 Mbaud, then 921600 are tried), otherwise at 115200."""
+    ser, hello = find_ambit(port)
+    if baud and baud != BAUD:
+        if not frun_baud_ok(ser, baud):
+            print(f"note: this firmware has no fast reply baud: replies at {BAUD} baud "
+                  f"(streams need >= 8.3 ms per sample)")
+            baud = None
+        else:
+            for b in dict.fromkeys(x for x in (baud, 2_000_000, 921_600) if x <= baud):
+                if link_ok(ser, b):
+                    if b != baud:
+                        print(f"note: the serial bridge does not carry {baud} baud; replies at {b}")
+                    baud = b
+                    break
+            else:
+                print(f"note: no fast reply baud gets through this bridge: replies at {BAUD} baud")
+                baud = None
+    amb = Ambit(ser, hello, save_dir, None if baud == BAUD else baud)
+    print(f"Connected to AMBIT '{amb.name}' on {ser.port}, firmware {amb.fw}, replies at {amb.baud or BAUD} baud")
+    return amb
 
 
 # ── waveforms ──────────────────────────────────────────────────────────────────────────────
@@ -834,7 +1188,14 @@ def square(f, period_us, n, lo=0, hi=MAX_MA, duty=0.5):
     spp = 1e6 / (f * period_us)
     if abs(spp - round(spp)) > 1e-9:
         print(f"note: {spp:.3f} samples per period (not an integer): edges jitter by one sample")
-    return snap_ma(np.where(((f * _t(n, period_us)) % 1.0) < duty, hi, lo))
+    on = duty * spp
+    if spp >= 1 and abs(on - round(on)) > 1e-9:
+        print(f"note: the on part is {on:.3f} samples (not an integer): pulse widths differ by one sample")
+    # Compare with a tolerance: the cycle phase of a sample on an exact edge lands a hair off it
+    # (1.2 % 1.0 = 0.19999999999999996), which put an extra 'on' sample in some periods (41 of 200
+    # instead of 40), and 0.9999999999 is the start of the next period, not its end.
+    cyc = (f * _t(n, period_us)) % 1.0
+    return snap_ma(np.where((cyc < duty - 1e-9) | (cyc > 1 - 1e-9), hi, lo))
 
 
 def sine(f, period_us, n, lo=0, hi=MAX_MA, phase=0.0):
@@ -843,10 +1204,16 @@ def sine(f, period_us, n, lo=0, hi=MAX_MA, phase=0.0):
 
 
 def odd_log_bins(n_tones, max_bin):
-    """Log-spaced odd FFT bins 1..max_bin (unique)."""
-    b = np.unique(np.round(np.logspace(0, np.log10(max_bin), n_tones * 3)).astype(int) | 1)
-    idx = np.unique(np.round(np.linspace(0, len(b) - 1, n_tones)).astype(int))
-    return b[idx]
+    """Up to n_tones odd FFT bins from 1 to max_bin, as close to log-spaced as distinct odd integers
+    allow (the nearest odd bin to each log step, pushed up past the one before it)."""
+    max_bin = int(max_bin) - (1 - int(max_bin) % 2)
+    out = []
+    for t in np.logspace(0, np.log10(max(max_bin, 1)), n_tones):
+        b = max(int(2 * round((t - 1) / 2) + 1), out[-1] + 2 if out else 1)
+        if b > max_bin:
+            break
+        out.append(b)
+    return np.array(out, dtype=int)
 
 
 def multisine(bins, period_us, n, lo=0, hi=MAX_MA, phases="minimax", seed=0, tries=400):
@@ -915,10 +1282,17 @@ def ls_phasors(t, y, freqs, trend=True):
 
 
 def dark(run, name="leaf"):
-    """Dark channel minus its actinic-off level (samples at 0 mA, else the minimum)."""
+    """Dark channel minus its actinic-off level: the median of the samples at 0 mA, or with the
+    light never off (an offset), the channel extrapolated to 0 mA (straight-line fit on the
+    current; the minimum would make the channel's relative modulation look larger than the
+    light's)."""
     y = run.col(name)
     off = run.act == 0
-    return y - (np.median(y[off]) if off.any() else y.min())
+    if off.any():
+        return y - np.median(y[off])
+    if np.ptp(run.act) > 0:
+        return y - np.polyfit(run.act, y, 1)[1]
+    return y - y.min()
 
 
 def lockin(run, f, y=None, harmonics=(1, 2, 3), zoh=True, trend=True):
@@ -926,7 +1300,7 @@ def lockin(run, f, y=None, harmonics=(1, 2, 3), zoh=True, trend=True):
     y = run.F if y is None else np.asarray(y, dtype=float)
     spp = run.fs / f
     n_use = int(round(np.floor(len(y) / spp + 1e-9) * spp))
-    if n_use < spp:
+    if n_use < spp - 1e-6:          # spp = fs / f carries rounding (330.00000000000006 for 330)
         raise ValueError("record shorter than one period")
     t = run.t[:n_use]
     fh = [h * f for h in harmonics]
@@ -1046,6 +1420,8 @@ class LiveModulationPlot:
         return run.skip(k - w), k - w
 
     def __call__(self, run):
+        if isinstance(run, Repeats):        # Ambit.repeat() hands its Repeats so far
+            run = run.run
         sub, k0 = self.window(run)
         t = ((k0 + np.arange(len(sub.act))) * run.period_us + sub.cols["late_us"]) / 1e6
         traces = {"r630": sub.r630, "s630": sub.s630, "F": sub.F}
@@ -1087,3 +1463,1015 @@ class LiveModulationPlot:
         self.ax_p.set_title("phase [deg] (+ = leads the light; unwrapped)", fontsize=9)
         self.ax_p.set_xlabel("time since start [s]")
         self.handle.update(self.fig)
+
+
+class LiveRepeatPlot:
+    """Auto-updating view of a table played back to back; pass it as Ambit.repeat(on_update=...).
+
+    Left, the LAST complete repetition (thin, coloured) over the MEAN of all of them (black): the
+    actinic table, F = s630 / r630, s630 and r630. Right, one point per repetition, one panel each:
+    the mean of F and every entry of metrics(run) -> {name: value} (e.g. a lock-in gain and phase;
+    phases are unwrapped) — drift, bleaching or adaptation show as a trend. metrics=None: F's mean
+    and its modulation (standard deviation / mean). Each repetition is evaluated once. Drawn
+    through one IPython display handle, so the figure updates in place in the notebook."""
+
+    TRACES = (("F", "F = s630/r630", "C0"), ("s630", "s630 (signal)", "C1"), ("r630", "r630 (reference)", "C2"))
+
+    def __init__(self, title="", metrics=None, max_points=4000):
+        from IPython.display import display
+        self.title, self.metrics, self.max_points = title, metrics, max_points
+        self.values = []                    # per repetition: {name: value}
+        self.fig = plt.figure(figsize=(13, 8.5), layout="constrained")
+        gs = self.fig.add_gridspec(4, 2, width_ratios=[2.3, 1])
+        self.ax = [self.fig.add_subplot(gs[0, 0])]
+        self.ax += [self.fig.add_subplot(gs[i, 0], sharex=self.ax[0]) for i in range(1, 4)]
+        self._right = gs[:, 1]
+        self.ax_h = None                    # one panel per value, made once the names are known
+        plt.close(self.fig)                 # shown through the handle only
+        self.handle = display(self.fig, display_id=True)
+
+    def _metrics(self, run):
+        if self.metrics:
+            return dict(self.metrics(run))
+        F = run.F
+        return {"F modulation (sd/mean)": float(np.std(F) / np.mean(F))}
+
+    def __call__(self, rep):
+        if not rep.count:
+            return
+        while len(self.values) < rep.count:
+            r = rep.rep(len(self.values))
+            v = {"F mean": float(np.mean(r.F))}
+            v.update(self._metrics(r))
+            self.values.append(v)
+        last, mean = rep.rep(-1), rep.mean()
+        step = max(1, rep.n // self.max_points)       # long tables: plot every step-th sample
+        t = np.arange(rep.n)[::step] * rep.period_us / 1e6
+        for a in self.ax:
+            a.clear()
+        self.ax[0].step(t, last.act[::step], where="post", color="k", lw=0.9)
+        self.ax[0].set_ylabel("actinic [mA]")
+        for a, (key, label, col) in zip(self.ax[1:], self.TRACES):
+            a.plot(t, getattr(last, key)[::step], lw=0.6, color=col, alpha=0.8, label=f"repetition {rep.count - 1}")
+            if rep.count > 1:
+                a.plot(t, getattr(mean, key)[::step], lw=0.9, color="k", label=f"mean of {rep.count}")
+            a.set_ylabel(label)
+        self.ax[1].legend(fontsize=8, loc="upper right")
+        self.ax[-1].set_xlabel("time in the repetition [s]")
+        gaps = (f"; gaps {1e3 * np.median(rep.gaps_s):.0f} ms" if len(rep.gaps_s) else "; gapless")
+        self.ax[0].set_title(f"{self.title}   —   {rep.count} repetitions ({len(rep.cols['idx'])} samples, "
+                             f"{rep.t_end_s:.1f} s){gaps}", fontsize=9)
+        names = list(self.values[0])
+        if self.ax_h is None:
+            sub = self._right.subgridspec(len(names), 1)
+            self.ax_h = [self.fig.add_subplot(sub[0])]
+            self.ax_h += [self.fig.add_subplot(sub[i], sharex=self.ax_h[0]) for i in range(1, len(names))]
+        x = np.arange(len(self.values))
+        for i, (a, name) in enumerate(zip(self.ax_h, names)):
+            a.clear()
+            y = np.array([v[name] for v in self.values], dtype=float)
+            if "phase" in name:
+                y = np.degrees(np.unwrap(np.radians(y)))
+            a.plot(x, y, ".-", ms=4, lw=0.8, color=f"C{i}")
+            a.set_title(f"{name} per repetition", fontsize=9)
+        self.ax_h[-1].set_xlabel("repetition")
+        self.handle.update(self.fig)
+
+
+def lockin_metrics(f, harmonic=1):
+    """metrics(run) for LiveRepeatPlot: F's lock-in gain and phase at f (zoh=True, as print_lockin)."""
+    def m(run):
+        d = lockin(run, f, run.F, (harmonic,), zoh=True)[harmonic]
+        return {f"F gain @ {f:g} Hz": d["gain_rel"], f"F phase @ {f:g} Hz [deg]": d["phase_deg"]}
+    return m
+
+
+def print_repeat_lockin(rep, f, harmonics=(1, 2, 3)):
+    """Lock-in of the mean repetition (print_lockin), then F's gain and phase at f over the
+    repetitions: mean ± standard deviation (the spread is the noise of one repetition plus drift)."""
+    print(f"  mean of {rep.count} repetitions:")
+    print_lockin(rep.mean(), f, harmonics)
+    if rep.count > 1:
+        li = rep.per_rep(lambda r: lockin(r, f, r.F, (1,), zoh=True)[1])
+        g = np.array([d["gain_rel"] for d in li])
+        ph_m, ph_s = circ_stats([d["phase_deg"] for d in li])
+        print(f"  F per repetition: gain {g.mean():.4f} ± {g.std(ddof=1):.4f}, "
+              f"phase {ph_m:+.2f} ± {ph_s:.2f}° (n = {rep.count})")
+
+
+def circ_stats(deg, axis=None):
+    """Circular mean (in ±180°) and standard deviation of phases in degrees: a phase near ±180°
+    (a response that falls when the light rises) averages to ±180°, not to 0."""
+    deg = np.asarray(deg, dtype=float)
+    m = np.degrees(np.angle(np.mean(np.exp(1j * np.radians(deg)), axis=axis)))
+    d = _wrap(deg - (np.expand_dims(m, axis) if axis is not None else m))
+    n = deg.shape[axis] if axis is not None else deg.size
+    s = np.sqrt(np.sum(d ** 2, axis=axis) / max(n - 1, 1))
+    return m, s
+
+
+# ── experiments: plan → run → analyse ──────────────────────────────────────────────────────
+# The notebook asks for physical settings: a frequency (or a band), the light's OFFSET (the
+# light at the bottom of the wave) and AMPLITUDE (how far above it the wave rises: the light spans
+# offset … offset + amplitude mA), the wave's own settings, and REPEAT. A plan_* function turns
+# them into the table and the sample period that play the request
+#
+#  1. WITHOUT JITTER: every modulation period is the same whole number of samples (a pulse a whole
+#     number of samples; a multisine's tones whole cycles of its table), the sample period is a
+#     whole number of µs (the frequency moves ≤ 0.1 % onto that grid when it must; printed), and
+#     the repetitions follow each other on one sample grid with no gap: one stored run when they
+#     all fit in 1999 samples, else a stream. Stored runs back to back (a gap of ≈ 0.6 s with the
+#     light held, every 1999 samples) only when neither can play the request, or prefer="rate".
+#
+#  2. WITH THE MOST INFORMATION PER SECOND for gain and phase: sampling rate / noise². What the
+#     AMBIT does around a sample sets its noise (bench 2026-12-10, constant light, AmbitV003; F sd):
+#        stored, ≥ 900 µs per sample (WFI or light sleep through the sequence)   2.0–2.4 %
+#        stored, < 900 µs (the core busy-waits through the sequence)            3.7–4.9 %
+#        streamed at its 1.5 ms floor (a row goes out during every sample)      2.6–2.8 %
+#        streamed at ≥ 2.0 ms (light sleep)                                     2.2–2.4 %
+#     so a plan never samples faster than 900 µs (1111 Hz carries 2.4× the information of 750 µs
+#     busy-waiting), and one stored run at 900 µs carries ≈ 2.4× what a stream at 1.5 ms does.
+#     Timing is not the limit: edges ≤ 7 µs late, the light's write instant sd 3–7 µs.
+#
+# amb.run(plan) plays it with a live view (REPEAT 0: until you interrupt the kernel) and returns
+# a Repeats (rep.plan); analyse(rep) gives the gain and phase, their standard errors and figures.
+
+QUIET_MIN_PERIOD_US = 900       # PAM.cpp fmod_pick_quiet_mode(): WFI from 450 + 150 + 300 µs; below, busy-wait
+NOISE_STORE = 1.0               # F noise per sample, relative (table above)
+NOISE_STREAM = 1.2              # a stream below its light-sleep floor
+NOISE_STREAM_SLEEP = 1.05       # a stream at ≥ floor + STREAM_SLEEP_US (light sleep)
+STREAM_SLEEP_US = 500           # PAM.cpp kFmodReadySleepUs − kFmodReadyWfiUs
+F_TOL = 1e-3                    # a played frequency may move this much onto the whole-µs grid ...
+EXACT_COST = 1.15               # ... but an exact one is taken when it costs ≤ 15 % of the sampling rate
+DUTY_TOL = 0.005                # a pulse's duty may move this much (of a period) to whole samples
+MIN_SPP_TONE = 4                # samples per period of a multisine's top tone / a square chirp's top frequency
+MIN_CHIRP_CYCLES = 2            # an automatic chirp lasts long enough for this many cycles of its lowest frequency
+LIVE_WINDOW_S = 2.0             # live view of a periodic wave: the running lock-in window
+CHIRP_BIN_LIGHT = 0.25          # a chirp is analysed where every log bin holds the sweep ≥ this share of the median bin's time
+LEAF_MIN_COUNTS = 50            # below this modulation (counts) the leaf check is flagged as noise-limited
+ROW_BYTES = 45                  # one stored row on the wire (the gap between back-to-back stored runs)
+PERIODIC = ("square", "pulse", "sine")
+
+
+def limits(amb=None, farred=False):
+    """Shortest sample periods [µs] a plan uses — "store": a stored run (never below 900 µs, where
+    the AMBIT busy-waits and the samples get noisier), "stream": an open stream at the session's
+    reply baud — and that "baud". Asked from the AMBIT once per session; amb=None: the 2 Mbaud
+    values without far-red (planning offline)."""
+    if amb is None:
+        if farred:
+            raise ValueError("far-red limits are asked from the AMBIT: give amb=")
+        return {"store": QUIET_MIN_PERIOD_US, "stream": 1515, "baud": FAST_BAUD}
+    cache = amb.__dict__.setdefault("_limits", {})
+    if farred not in cache:
+        store = amb.floor([0], repeats=1, out=OUT_STORE, farred=farred)
+        cache[farred] = {"store": max(store, QUIET_MIN_PERIOD_US), "stream": amb.stream_floor(farred=farred),
+                         "baud": amb.baud or BAUD}
+    return dict(cache[farred])
+
+
+def light_range(offset_ma, amplitude_ma):
+    """(lo, hi, notes): the LED currents of a wave from offset_ma up to offset_ma + amplitude_ma."""
+    lo, top = float(offset_ma), float(offset_ma) + float(amplitude_ma)
+    if amplitude_ma <= 0:
+        raise ValueError(f"AMPLITUDE_MA must be > 0 (got {amplitude_ma})")
+    if lo < 0 or top > MAX_MA:
+        raise ValueError(f"the light would span {lo:g}–{top:g} mA: it needs OFFSET_MA ≥ 0 and "
+                         f"OFFSET_MA + AMPLITUDE_MA ≤ {MAX_MA}")
+    lo_s, hi_s = int(snap_ma(lo)), int(snap_ma(top))
+    if hi_s <= lo_s:
+        raise ValueError(f"{lo:g}–{top:g} mA is a single LED current ({lo_s} mA): the LED drives 0 or "
+                         f"4–254 mA in 2 mA steps")
+    notes = []
+    if (lo_s, hi_s) != (lo, top):
+        notes.append(f"the LED drives 0 or 4–254 mA in 2 mA steps: the light spans {lo_s}–{hi_s} mA")
+    return lo_s, hi_s, notes
+
+
+def _fit(f, t_min, spp_hi, spp_lo, ok=None, exact=None):
+    """(samples per period, sample period [µs], frequency played) with the shortest whole-µs period
+    ≥ t_min giving spp_lo ≤ spp ≤ spp_hi whole samples per period (and ok(spp)), the frequency
+    within F_TOL. An exact frequency (and exact(spp)) is taken when it costs ≤ EXACT_COST of the
+    sampling rate. None if nothing fits."""
+    ok = ok or (lambda s: True)
+    exact = exact or (lambda s: True)
+    spp_hi = min(int(spp_hi), int(1e6 / (f * t_min) + 1e-9))
+    spp_lo = max(int(spp_lo), 1)
+    best = None
+    for spp in range(spp_hi, spp_lo - 1, -1):
+        if not ok(spp):
+            continue
+        T = max(int(t_min), int(round(1e6 / (f * spp))))
+        if T > MAX_PERIOD_US:
+            return None
+        if abs(1e6 / (spp * T) / f - 1) <= F_TOL:
+            best = (spp, T, 1e6 / (spp * T))
+            break
+    if best is None:
+        return None
+    for also in (exact, lambda s: True):     # exact in every respect first, then the frequency alone
+        for spp in range(best[0], spp_lo - 1, -1):
+            Te = 1e6 / (f * spp)
+            if Te > EXACT_COST * best[1]:
+                break
+            if Te >= t_min and abs(Te - round(Te)) < 1e-6 and ok(spp) and also(spp):
+                return spp, int(round(Te)), float(f)
+    return best
+
+
+@dataclass
+class _Way:
+    way: str            # "store" (one stored run), "stream", "packs" (stored runs back to back)
+    spp: int            # samples per modulation period (periodic) or per table (multisine, chirp)
+    period_us: int
+    f: float = None     # frequency played (periodic) / base frequency (multisine)
+    score: float = 0.0  # information per second: rate / noise² × the time not lost in gaps
+    gap_s: float = 0.0  # gap between stored runs (packs)
+    short: bool = False # a chirp table too short for its lowest frequency (chosen last)
+
+    @property
+    def fs(self):
+        return 1e6 / self.period_us
+
+
+def _way(way, fit, lim):
+    spp, T, f, *short = fit
+    noise = NOISE_STORE
+    if way == "stream":
+        noise = NOISE_STREAM_SLEEP if T >= lim["stream"] + STREAM_SLEEP_US else NOISE_STREAM
+    w = _Way(way, spp, T, f, (1e6 / T) / noise ** 2, short=bool(short and short[0]))
+    if way == "packs":
+        rows = (MAX_SAMPLES // spp) * spp
+        run_s = rows * T / 1e6
+        w.gap_s = 0.13 + rows * ROW_BYTES * 10 / lim["baud"]
+        w.score *= run_s / (run_s + w.gap_s)
+    return w
+
+
+def _ways(fit_for, repeat, n_of, lim):
+    """The ways a request can be played: fit_for(t_min, n_max) -> fit or None; n_of(fit) = table
+    length. Stored runs back to back only when the repetitions do not fit in one."""
+    out = []
+    if repeat:
+        c = fit_for(lim["store"], MAX_SAMPLES // repeat)
+        if c:
+            out.append(_way("store", c, lim))
+    c = fit_for(lim["stream"], MAX_SAMPLES)
+    if c:
+        out.append(_way("stream", c, lim))
+    c = fit_for(lim["store"], MAX_SAMPLES)
+    if c and (not repeat or n_of(c) * repeat > MAX_SAMPLES):
+        out.append(_way("packs", c, lim))
+    return out
+
+
+def _choose(ways, prefer):
+    if prefer not in ("gapless", "rate"):
+        raise ValueError(f"prefer must be 'gapless' or 'rate', not {prefer!r}")
+    pool = ([w for w in ways if w.way != "packs"] if prefer == "gapless" else []) or ways
+    return max([w for w in pool if not w.short] or pool, key=lambda w: w.score)
+
+
+WAY_TEXT = {"store": "one stored run: no gap", "stream": "one stream: no gap",
+            "packs": "stored runs back to back"}
+
+
+@dataclass
+class Plan:
+    """What amb.run() plays: `levels` (one event: a modulation period, a multisine table or a
+    chirp) at `period_us`, REPEAT events back to back the `way` chosen. print(plan) says what and
+    why; plan.preview() draws the light."""
+    name: str
+    wave: str                   # square, pulse, sine, multisine, chirp
+    levels: np.ndarray
+    period_us: int
+    repeat: int                 # events back to back (0 = until the kernel is interrupted)
+    way: str                    # store / stream / packs
+    lo: int
+    hi: int
+    f: float = None             # periodic: frequency played; multisine: base frequency (bin 1)
+    spp: int = None             # periodic: samples per period
+    duty: float = None          # square / pulse: the duty played
+    tones: np.ndarray = None    # multisine: tone frequencies
+    bins: np.ndarray = None     # multisine: tone bins (odd multiples of f)
+    crest: float = None         # multisine crest factor
+    band: tuple = None          # chirp: (f_start, f_end); analysed in analysis_band
+    kind: str = None            # chirp law
+    shape: str = None           # chirp shape
+    farred: bool = False
+    asked: dict = field(default_factory=dict)
+    ways: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+    @property
+    def fs(self):
+        return 1e6 / self.period_us
+
+    @property
+    def n(self):
+        return len(self.levels)
+
+    @property
+    def event_s(self):
+        return self.n * self.period_us / 1e6
+
+    @property
+    def chosen(self):
+        return next(w for w in self.ways if w.way == self.way)
+
+    @property
+    def analysis_band(self):
+        """Chirp: the band analysed. Within 1.5 × the lowest … the highest / 1.2 Hz, it starts at the
+        log bin (24 over that span, as tf_chirp) from which every bin up holds the sweep for ≥
+        CHIRP_BIN_LIGHT of the median bin's time (the light a bin gets is the time spent in it),
+        and not below the table's first DFT line. A log chirp spends equal time per octave and keeps
+        its whole span; a linear one hurries through its low end (≈ 10 % of the median's light in
+        its lowest bins: noisy and open to slow drift), so it starts higher."""
+        if self.band is None:
+            return None
+        lo, hi = sorted(self.band)
+        lo, hi = lo * 1.5, hi / 1.2
+        _, finst = chirp(self.band[0], self.band[1], self.period_us, self.n, kind=self.kind, shape=self.shape)
+        edges = np.logspace(np.log10(lo), np.log10(hi), 25)
+        dwell = np.histogram(finst, edges)[0].astype(float)
+        weak = np.nonzero(dwell < CHIRP_BIN_LIGHT * np.median(dwell))[0]
+        start = int(weak[-1]) + 1 if len(weak) else 0
+        if start >= len(dwell):
+            start = 0
+        return max(float(edges[start]), 1e6 / (self.n * self.period_us)), hi
+
+    @property
+    def title(self):
+        light = f"{self.lo}→{self.hi} mA"
+        if self.wave in ("square", "pulse"):
+            return f"{self.wave} {self.f:.6g} Hz, {100 * self.duty:.3g} % on, {light}"
+        if self.wave == "sine":
+            return f"sine {self.f:.6g} Hz, {light}"
+        if self.wave == "multisine":
+            return f"multisine {self.tones[0]:.4g}–{self.tones[-1]:.4g} Hz, {len(self.tones)} tones, {light}"
+        return f"{self.kind} chirp ({self.shape}) {self.band[0]:g}→{self.band[1]:g} Hz in {self.event_s:.3g} s, {light}"
+
+    @property
+    def meta(self):
+        """JSON-friendly description saved with the run."""
+        m = {"wave": self.wave, "lo_mA": self.lo, "hi_mA": self.hi, "way": self.way, "asked": self.asked}
+        for k in ("f", "spp", "duty", "crest", "kind", "shape"):
+            if getattr(self, k) is not None:
+                m[k] = float(getattr(self, k)) if isinstance(getattr(self, k), (float, np.floating)) else getattr(self, k)
+        if self.tones is not None:
+            m.update(tones=[float(x) for x in self.tones], bins=[int(b) for b in self.bins])
+        if self.band is not None:
+            m["band"] = [float(x) for x in self.band]
+        return m
+
+    def __repr__(self):
+        w = self.chosen
+        L = [self.title]
+        if self.wave in PERIODIC:
+            sh = f", {int(round(self.duty * self.spp))} on" if self.wave != "sine" else ""
+            exact = (f"plays exactly {self.f:.6g} Hz" if abs(self.f / self.asked["freq"] - 1) < 1e-12 else
+                     f"plays {self.f:.7g} Hz ({100 * (self.f / self.asked['freq'] - 1):+.3f} %: whole µs)")
+            L.append(f"  sampling   {self.fs:.1f} Hz: {self.spp} samples of {self.period_us} µs per period{sh}; "
+                     f"every period identical; {exact}")
+            event = "periods"
+        elif self.wave == "multisine":
+            L.append(f"  tones      {', '.join(f'{x:.4g}' for x in self.tones)} Hz (odd multiples of "
+                     f"{self.f:.6g} Hz; crest factor {self.crest:.2f})")
+            L.append(f"  sampling   {self.fs:.1f} Hz: a table of {self.n} samples of {self.period_us} µs "
+                     f"= one period of {self.f:.6g} Hz; the top tone gets {self.n / self.bins[-1]:.1f} samples per period")
+            event = "tables"
+        else:
+            f_top = max(self.band)
+            L.append(f"  sampling   {self.fs:.1f} Hz: {self.n} samples of {self.period_us} µs; "
+                     f"{1e6 / (self.period_us * f_top):.1f} samples per period at {f_top:g} Hz, "
+                     f"{self.event_s * min(self.band):.2g} cycles' time at {min(self.band):g} Hz; "
+                     f"analysed {self.analysis_band[0]:.3g}–{self.analysis_band[1]:.3g} Hz")
+            event = "sweeps"
+        if self.repeat:
+            total = self.repeat * self.event_s
+            L.append(f"  REPEAT {self.repeat:<4d}{event} back to back = {total:.1f} s, {WAY_TEXT[self.way]}"
+                     + (f" (≈ {w.gap_s:.2f} s gap every {MAX_SAMPLES // self.n} {event})" if self.way == "packs" else ""))
+        else:
+            L.append(f"  REPEAT 0   {event} back to back until you interrupt the kernel (■), {WAY_TEXT[self.way]}"
+                     + (f" (≈ {w.gap_s:.2f} s gap every {MAX_SAMPLES // self.n} {event})" if self.way == "packs" else ""))
+        for o in self.ways:
+            if o is not w:
+                why = (f", but a sweep of only {o.spp * o.period_us / 1e6:.2g} s" if o.short else
+                       f", but gaps of ≈ {o.gap_s:.2f} s (prefer='rate')" if o.way == "packs" else "")
+                L.append(f"  instead    {WAY_TEXT[o.way]} at {o.fs:.0f} Hz: gain/phase errors "
+                         f"×{math.sqrt(w.score / o.score):.2f} in the same time{why}")
+        L += [f"  note       {n}" for n in self.notes]
+        return "\n".join(L)
+
+    __str__ = __repr__
+
+    def preview(self, events=None):
+        """Draw the light of one event (two periods of a periodic wave): what amb.run() plays."""
+        k = events or (2 if self.wave in PERIODIC else 1)
+        lv = np.tile(self.levels, k)
+        t = np.arange(len(lv) + 1) * self.period_us / 1e6
+        fig, ax = plt.subplots(figsize=(11, 2.4))
+        ax.stairs(lv, t, color="k", lw=0.9, baseline=None)
+        if len(lv) <= 120:
+            ax.plot(t[:-1], lv, ".", ms=4, color="C3", label="one sample each")
+            ax.legend(fontsize=8, loc="upper right")
+        ax.set(xlabel="time [s]", ylabel="actinic [mA]", ylim=(-5, MAX_MA + 10),
+               title=f"{self.title}: {k} {'period' if self.wave in PERIODIC else 'event'}{'s' * (k > 1)} of the light")
+        fig.tight_layout()
+        plt.show()
+
+
+def _plan_periodic(wave, freq, offset_ma, amplitude_ma, repeat, amb, farred, prefer, name, spp_lo, ok=None,
+                   exact=None, loose=None, **asked):
+    freq, repeat = float(freq), int(repeat)
+    if freq <= 0:
+        raise ValueError("the frequency must be > 0")
+    if repeat < 0:
+        raise ValueError("REPEAT must be ≥ 0 (0 = until you interrupt the kernel)")
+    lo, hi, notes = light_range(offset_ma, amplitude_ma)
+    lim = limits(amb, farred)
+
+    def ways(okf):
+        return _ways(lambda t, n: _fit(freq, t, n, spp_lo, okf, exact), repeat, lambda c: c[0], lim)
+
+    ws = ways(ok)
+    if not ws and loose is not None:
+        ws = ways(loose)
+    if not ws:
+        fast = int(1e6 / (spp_lo * lim["store"]))
+        raise ValueError(f"{freq:g} Hz is too fast for a {wave}: it needs ≥ {spp_lo} samples per period and the "
+                         f"AMBIT samples at ≤ {1e6 / lim['store']:.0f} Hz (≤ {fast} Hz)")
+    best = _choose(ws, prefer)
+    return Plan(name or f"{wave}_{freq:g}Hz", wave, None, best.period_us, repeat, best.way, lo, hi, f=best.f,
+                spp=best.spp, farred=farred, asked=dict(freq=freq, offset_ma=offset_ma, amplitude_ma=amplitude_ma,
+                                                        repeat=repeat, **asked), ways=ws, notes=notes)
+
+
+def plan_square(freq, offset_ma, amplitude_ma, repeat, duty=0.5, amb=None, farred=False, prefer="gapless",
+                name=None):
+    """Square wave (duty 0.5) or pulse train: the light at offset + amplitude for `duty` of every
+    period, at offset for the rest, starting with the pulse. REPEAT = periods back to back (0 =
+    until you interrupt the kernel). Every period is the same whole number of samples and the pulse
+    a whole number of them (the duty moves ≤ 0.5 % of a period to get there; printed).
+    amb: the connected AMBIT (its limits); prefer="rate" allows gaps for a faster sampling."""
+    if not 0 < duty < 1:
+        raise ValueError(f"DUTY must be between 0 and 1 (got {duty})")
+
+    def loose(s):
+        return 1 <= round(duty * s) <= s - 1
+
+    def ok(s):
+        return loose(s) and abs(round(duty * s) / s - duty) <= DUTY_TOL
+
+    def exact(s):
+        return abs(duty * s - round(duty * s)) < 1e-9
+
+    wave = "square" if duty == 0.5 else "pulse"
+    p = _plan_periodic(wave, freq, offset_ma, amplitude_ma, repeat, amb, farred, prefer, name, 2, ok, exact, loose,
+                       duty=duty)
+    on = int(round(duty * p.spp))
+    p.levels = np.array([p.hi] * on + [p.lo] * (p.spp - on))
+    p.duty = on / p.spp
+    if abs(p.duty - duty) > 1e-9:
+        p.notes.append(f"duty {duty:g} plays as {p.duty:.4g} ({on} of {p.spp} samples on)")
+    return p
+
+
+def plan_sine(freq, offset_ma, amplitude_ma, repeat, amb=None, farred=False, prefer="gapless", name=None):
+    """Sine from offset (its bottom) to offset + amplitude (its top), starting at mid-range going up.
+    REPEAT = periods back to back (0 = until you interrupt the kernel). Every period is the same
+    staircase of ≥ 8 whole samples (the light is the table held for one sample: analyse() corrects
+    for that hold)."""
+    p = _plan_periodic("sine", freq, offset_ma, amplitude_ma, repeat, amb, farred, prefer, name, MIN_SPP_SINE)
+    k = np.arange(p.spp)
+    p.levels = snap_ma(p.lo + (p.hi - p.lo) * (np.sin(2 * np.pi * k / p.spp) + 1) / 2)
+    if (p.hi - p.lo) / 2 < 20:
+        p.notes.append(f"only {(p.hi - p.lo) // 2 + 1} LED currents between {p.lo} and {p.hi} mA: a coarse "
+                       f"staircase (harmonics); a larger AMPLITUDE_MA is smoother")
+    return p
+
+
+def plan_multisine(f_lo, f_hi, offset_ma, amplitude_ma, repeat, n_tones=10, phases="minimax", amb=None,
+                   farred=False, prefer="gapless", name=None):
+    """Equal-amplitude tones from f_lo to f_hi, log-spaced on ODD multiples of the base frequency
+    f_lo: the table is one period of f_lo, so every tone completes whole cycles in it and the
+    repetitions join seamlessly (even multiples, and odd ones left empty, then show the response's
+    distortion). The shortest table that holds f_lo leaves the most room for a fast sampling; the top
+    tone keeps ≥ 4 samples per period. phases: "minimax" (lowest crest factor of a few hundred random
+    sets: the most modulation per tone), "schroeder", "random", "zero". REPEAT = tables back to back."""
+    repeat = int(repeat)
+    if not 0 < f_lo < f_hi:
+        raise ValueError("need 0 < F_LOW < F_HIGH")
+    if repeat < 0:
+        raise ValueError("REPEAT must be ≥ 0 (0 = until you interrupt the kernel)")
+    lo, hi, notes = light_range(offset_ma, amplitude_ma)
+    lim = limits(amb, farred)
+    n_lo = math.ceil(MIN_SPP_TONE * f_hi / f_lo - 1e-9)
+    if n_lo > MAX_SAMPLES:
+        raise ValueError(f"F_HIGH / F_LOW ≤ {MAX_SAMPLES // MIN_SPP_TONE}: the table (one period of F_LOW, "
+                         f"≤ {MAX_SAMPLES} samples) must give the top tone ≥ {MIN_SPP_TONE} samples per period")
+    ws = _ways(lambda t, n: _fit(f_lo, t, n, n_lo), repeat, lambda c: c[0], lim)
+    if not ws:
+        raise ValueError(f"{f_lo:g}–{f_hi:g} Hz does not fit: the top tone needs ≤ "
+                         f"{1e6 / (MIN_SPP_TONE * f_hi):.0f} µs per sample")
+    best = _choose(ws, prefer)
+    N, T, f0 = best.spp, best.period_us, best.f
+    b_max = int(min(f_hi / f0 * (1 + 1e-9), N / MIN_SPP_TONE))
+    b_max -= 1 - b_max % 2
+    bins = odd_log_bins(n_tones, max(b_max, 1))
+    if len(bins) < n_tones:
+        notes.append(f"only {len(bins)} odd multiples of {f0:.4g} Hz fit up to {f_hi:g} Hz: {len(bins)} tones")
+    levels, tones, crest = multisine(bins, T, N, lo, hi, phases)
+    if abs(f0 / f_lo - 1) > 1e-12:
+        notes.append(f"base frequency {f0:.6g} Hz ({100 * (f0 / f_lo - 1):+.3f} % from F_LOW: whole µs)")
+    return Plan(name or f"multisine_{phases}", "multisine", levels, T, repeat, best.way, lo, hi, f=f0,
+                tones=tones, bins=bins, crest=crest, farred=farred,
+                asked=dict(f_lo=f_lo, f_hi=f_hi, n_tones=n_tones, phases=phases, offset_ma=offset_ma,
+                           amplitude_ma=amplitude_ma, repeat=repeat), ways=ws, notes=notes)
+
+
+def plan_chirp(f_start, f_end, offset_ma, amplitude_ma, repeat, kind="log", shape="sine", duration_s=None,
+               amb=None, farred=False, prefer="gapless", name=None):
+    """A sweep from f_start to f_end (kind "linear": equal time per Hz, "log": equal time per octave,
+    "quadratic"; shape "sine", or "square": a bang-bang chirp whose edges fall on the sample grid),
+    one table per sweep, REPEAT sweeps back to back (0 = until you interrupt the kernel). The
+    sampling is as fast as the way allows while the top frequency keeps ≥ 8 samples per period (4
+    for a square chirp); the sweep fills the table at that rate, and is stretched (slower sampling)
+    to give at least 2 cycles' time at the lowest frequency when the top frequency allows.
+    duration_s fixes the length instead. Analysed from 1.5 × the lowest to the highest / 1.2 Hz, from
+    higher up where the sweep puts too little light into the low bins (Plan.analysis_band)."""
+    repeat = int(repeat)
+    if kind not in ("linear", "log", "quadratic") or shape not in ("sine", "square"):
+        raise ValueError("KIND: 'linear', 'log' or 'quadratic'; SHAPE: 'sine' or 'square'")
+    if min(f_start, f_end) <= 0 or f_start == f_end:
+        raise ValueError("need two different frequencies > 0")
+    if repeat < 0:
+        raise ValueError("REPEAT must be ≥ 0 (0 = until you interrupt the kernel)")
+    lo, hi, notes = light_range(offset_ma, amplitude_ma)
+    lim = limits(amb, farred)
+    f_bot, f_top = sorted((float(f_start), float(f_end)))
+    min_spp = MIN_SPP_SINE if shape == "sine" else MIN_SPP_TONE
+    t_top = int(1e6 / (min_spp * f_top))
+
+    def fit_for(t_min, n_max):
+        if n_max < 64 or t_top < t_min:
+            return None
+        if duration_s:
+            T = max(t_min, math.ceil(duration_s * 1e6 / n_max))
+            return None if T > t_top else (int(round(duration_s * 1e6 / T)), T, None)
+        T = min(max(t_min, math.ceil(MIN_CHIRP_CYCLES / f_bot * 1e6 / n_max)), t_top)
+        return n_max, T, None, n_max * T / 1e6 * f_bot < MIN_CHIRP_CYCLES * (1 - 1e-9)
+
+    ws = _ways(fit_for, repeat, lambda c: c[0], lim)
+    if not ws:
+        why = (f"{f_top:g} Hz needs ≤ {t_top} µs per sample ({min_spp} per period) but the AMBIT needs ≥ "
+               f"{lim['store']} µs" if t_top < lim["store"] else
+               f"DURATION_S = {duration_s:g} s needs > {MAX_SAMPLES} samples at ≤ {t_top} µs: ≤ "
+               f"{MAX_SAMPLES * t_top / 1e6:.2f} s")
+        raise ValueError(f"chirp {f_start:g}→{f_end:g} Hz does not fit: {why}")
+    best = _choose(ws, prefer)
+    N, T = best.spp, best.period_us
+    levels, _ = chirp(f_start, f_end, T, N, lo, hi, kind=kind, shape=shape)
+    if N * T / 1e6 * f_bot < MIN_CHIRP_CYCLES:
+        notes.append(f"{N * T / 1e6:.3g} s is {N * T / 1e6 * f_bot:.2g} cycles' time at {f_bot:g} Hz: the "
+                     f"low end is poorly resolved; narrow the band (≤ {f_top / (MAX_SAMPLES / (min_spp * MIN_CHIRP_CYCLES)):.3g}"
+                     f"–{f_top:g} Hz fits {MIN_CHIRP_CYCLES} cycles) or chain sine plans")
+    if shape == "square":
+        notes.append("a square chirp's edges fall on the sample grid: each period is ± one sample long")
+    return Plan(name or f"chirp_{kind}_{shape}", "chirp", levels, T, repeat, best.way, lo, hi, band=(f_start, f_end),
+                kind=kind, shape=shape, farred=farred,
+                asked=dict(f_start=f_start, f_end=f_end, kind=kind, shape=shape, duration_s=duration_s,
+                           offset_ma=offset_ma, amplitude_ma=amplitude_ma, repeat=repeat), ways=ws, notes=notes)
+
+
+# ── stepped sweep ──────────────────────────────────────────────────────────────────────────
+@dataclass
+class SweepPlan:
+    """One square plan per frequency (settle + periods periods, back to back), REPEAT whole sweeps."""
+    points: list
+    repeat: int
+    settle: int
+    periods: int
+
+    @property
+    def sweep_s(self):
+        return sum(p.repeat * p.event_s for p in self.points)
+
+    def __repr__(self):
+        p0 = self.points[0]
+        L = [f"stepped square sweep, {len(self.points)} frequencies, {100 * p0.asked['duty']:.3g} % on, "
+             f"{p0.lo}→{p0.hi} mA: {self.settle} settle + {self.periods} analysed periods per point "
+             f"(one sweep ≈ {self.sweep_s:.0f} s of light; REPEAT {self.repeat or '0 = until ■'})",
+             f"  {'asked [Hz]':>10s} {'plays [Hz]':>12s} {'sampling':>11s} {'samples/per':>12s}  way"]
+        for p in self.points:
+            L.append(f"  {p.asked['freq']:10g} {p.f:12.7g} {p.fs:9.1f} Hz {p.spp:12d}  {WAY_TEXT[p.way]}")
+        notes = sorted({n for p in self.points for n in p.notes})
+        L += [f"  note       {n}" for n in notes]
+        return "\n".join(L)
+
+    __str__ = __repr__
+
+
+def plan_sweep(freqs, offset_ma, amplitude_ma, repeat=1, periods=6, settle=1, duty=0.5, amb=None, farred=False,
+               prefer="gapless"):
+    """A Bode sweep: per frequency a square (plan_square) of settle + periods periods; the settle
+    periods are not analysed. REPEAT = whole sweeps (0 = until you interrupt the kernel)."""
+    pts = [plan_square(f, offset_ma, amplitude_ma, settle + periods, duty=duty, amb=amb, farred=farred,
+                       prefer=prefer, name=f"sweep_{f:g}Hz") for f in freqs]
+    return SweepPlan(pts, int(repeat), int(settle), int(periods))
+
+
+@dataclass
+class SweepResult:
+    plan: SweepPlan
+    sweeps: list            # per complete sweep: [(f, F gain, F phase, leaf gain, leaf phase)] per point
+    reps: dict              # the last sweep's Repeats per frequency
+    interrupted: bool = False
+
+
+def _sweep_point(rep, p, settle):
+    sub = rep.run.skip(settle * p.spp)
+    F1 = lockin(sub, p.f, sub.F, (1,), zoh=True)[1]
+    L1 = lockin(sub, p.f, dark(sub, "leaf"), (1,), zoh=False)[1]
+    return p.f, F1["gain_rel"], F1["phase_deg"], L1["gain_rel"], L1["phase_deg"]
+
+
+def bode_stats(sweeps):
+    """(sweeps, points, [f, F gain, F phase, leaf gain, leaf phase]) -> mean and sd per point; the
+    phases circular (F sits near ±180°: it falls when the light rises) and unwrapped along f."""
+    b = np.array(sweeps, dtype=float)
+    m, s = b.mean(axis=0), (b.std(axis=0, ddof=1) if len(b) > 1 else np.zeros_like(b[0]))
+    for c in (2, 4):
+        m[:, c], s[:, c] = circ_stats(b[:, :, c], axis=0)
+        m[:, c] = np.degrees(np.unwrap(np.radians(m[:, c])))
+    return m, s
+
+
+def draw_bode(fig, sweeps, partial=None, title=""):
+    """Mean ± sd of the complete sweeps (and the points of a sweep in progress, open markers)."""
+    for a in fig.axes:          # clearing a shared log axis while its twin is still log resets it to
+        a.set_xscale("linear")  # (0, 1) and warns: go linear first
+    fig.clear()
+    ax = fig.subplots(2, 1, sharex=True)
+    ax[0].set_xscale("log")
+    if sweeps:
+        m, s = bode_stats(sweeps)
+        ax[0].errorbar(m[:, 0], m[:, 1], s[:, 1], fmt="o-", capsize=3, color="C0", label="F")
+        ax[0].errorbar(m[:, 0], m[:, 3], s[:, 3], fmt="s--", capsize=3, color="C1", label="leaf dark (the light itself)")
+        ax[1].errorbar(m[:, 0], m[:, 2], s[:, 2], fmt="o-", capsize=3, color="C0", label="F (light reference, zoh)")
+        ax[1].errorbar(m[:, 0], m[:, 4], s[:, 4], fmt="s--", capsize=3, color="C1", label="leaf dark (sampled carrier)")
+    if partial:
+        q = np.array(partial, dtype=float)
+        ax[0].plot(q[:, 0], q[:, 1], "o", mfc="none", color="C0", label="sweep in progress")
+        ax[0].plot(q[:, 0], q[:, 3], "s", mfc="none", color="C1")
+        ax[1].plot(q[:, 0], q[:, 2], "o", mfc="none", color="C0")
+        ax[1].plot(q[:, 0], q[:, 4], "s", mfc="none", color="C1")
+    ax[0].set(yscale="log", ylabel="gain (relative / relative)",
+              title=f"{title} — mean ± sd of {len(sweeps)} sweep(s)")
+    ax[1].set(ylabel="phase [deg]", xlabel="modulation frequency [Hz]")
+    for a in ax:
+        if a.get_legend_handles_labels()[0]:
+            a.legend(fontsize=8)
+    fig.tight_layout()
+
+
+def run_sweep(amb, sp, live=True):
+    """Play a SweepPlan: REPEAT sweeps (0 = until you interrupt the kernel); the actinic stays at its
+    last level between points (persist) and goes off at the end. Returns a SweepResult."""
+    from IPython.display import display
+    sweeps, reps, stopped = [], {}, False
+    title = f"stepped square sweep — AMBIT {amb.name}"
+    fig = handle = None
+    if live:
+        fig = plt.figure(figsize=(9, 7))
+        plt.close(fig)
+        handle = display(fig, display_id=True)
+    t0 = time.monotonic()
+    try:
+        while not stopped and (sp.repeat == 0 or len(sweeps) < sp.repeat):
+            bode = []
+            for p in sp.points:
+                for attempt in range(3):    # a point that lost a sample in transfer is played again
+                    rep = amb.repeat(p.name, p.levels, p.period_us, p.repeat, persist=True, report=False,
+                                     how="stream" if p.way == "stream" else "store", **p.meta)
+                    if rep.head.get("interrupted") or rep.count >= p.repeat or rep.head.get("rc") not in (0, None):
+                        break
+                    print(f"{p.name}: {rep.lost} samples lost in transfer, played again")
+                rep.plan = p
+                reps[p.f] = rep
+                if rep.head.get("interrupted") or rep.count < p.repeat:
+                    stopped = True
+                    break
+                bode.append(_sweep_point(rep, p, sp.settle))
+                if live:
+                    draw_bode(fig, sweeps, bode, title)
+                    handle.update(fig)
+            if stopped:
+                print(f"interrupted during sweep {len(sweeps) + 1}: it is not used")
+                break
+            sweeps.append(bode)
+            print(f"sweep {len(sweeps)} done ({time.monotonic() - t0:.0f} s): {len(bode)} points")
+            if live:
+                draw_bode(fig, sweeps, None, title)
+                handle.update(fig)
+    except KeyboardInterrupt:
+        stopped = True
+        print(f"interrupted after {len(sweeps)} complete sweep(s)")
+    finally:
+        amb.lights_off()
+    return SweepResult(sp, sweeps, reps, stopped)
+
+
+# ── run ────────────────────────────────────────────────────────────────────────────────────
+def tone_metrics(tones):
+    """metrics(run) for LiveRepeatPlot: F's transfer function at a multisine's tones."""
+    def m(run):
+        _, H = tf_multisine(run, tones)
+        return {"F |H| mean over tones": float(np.mean(np.abs(H))),
+                "F phase median over tones [deg]": float(np.degrees(np.median(np.angle(H))))}
+    return m
+
+
+def chirp_metrics(lo, hi):
+    """metrics(run) for LiveRepeatPlot: F's transfer function from a chirp, lo–hi Hz."""
+    def m(run):
+        _, H = tf_chirp(run, lo, hi)
+        return {"F |H| mean (log bins)": float(np.mean(np.abs(H))),
+                "F phase median [deg]": float(np.degrees(np.median(np.angle(H))))}
+    return m
+
+
+def live_view(plan):
+    """The live figure for a plan: periodic waves the last LIVE_WINDOW_S seconds with a running
+    lock-in (LiveModulationPlot); multisines and chirps the last repetition over the mean with one
+    point per repetition (LiveRepeatPlot)."""
+    if plan.wave in PERIODIC:
+        periods = max(2, int(round(LIVE_WINDOW_S * plan.f)))
+        return LiveModulationPlot(plan.f, plan.spp, periods, wave="sine" if plan.wave == "sine" else "square",
+                                  title=plan.title)
+    if plan.wave == "multisine":
+        return LiveRepeatPlot(plan.title, tone_metrics(plan.tones))
+    return LiveRepeatPlot(plan.title, chirp_metrics(*plan.analysis_band))
+
+
+def run_plan(amb, plan, live=True, every_s=1.0, persist=False):
+    """Play a plan: REPEAT events back to back the plan's way, with a live view (REPEAT 0: until you
+    interrupt the kernel, ■ / Ctrl+C: the AMBIT stops, the light goes off, everything is kept).
+    Returns the Repeats with rep.plan set (a SweepPlan: run_sweep, a SweepResult)."""
+    if isinstance(plan, SweepPlan):
+        return run_sweep(amb, plan, live)
+    view = live_view(plan) if live and plan.repeat != 1 else None
+    rep = amb.repeat(plan.name, plan.levels, plan.period_us, plan.repeat, on_update=view, every_s=every_s,
+                     farred=plan.farred, persist=persist, how="stream" if plan.way == "stream" else "store",
+                     **plan.meta)
+    rep.plan = plan
+    return rep
+
+
+# ── analyse ────────────────────────────────────────────────────────────────────────────────
+CHANNELS = (("F", lambda r: r.F, True), ("s630", lambda r: r.s630, True), ("r630", lambda r: r.r630, True),
+            ("leaf (dark)", lambda r: dark(r, "leaf"), False))
+
+
+def _part(run, a, b):
+    """Samples a … b−1 of a run, on its own time axis."""
+    return Run(run.name, run.levels[a:b], run.period_us, run.head, {c: v[a:b] for c, v in run.cols.items()},
+               run.meta)
+
+
+def analyse(res, block_s=2.0, show=True):
+    """Gain and phase of what amb.run() measured, with standard errors and figures (by wave)."""
+    if isinstance(res, SweepResult):
+        out = analyse_sweep(res, show)
+        if res.reps:
+            p = next(iter(res.reps.values())).plan
+            _leaf_note(next(iter(res.reps.values())).run, p.lo, p.hi)
+        return out
+    wave = res.plan.wave
+    if wave in PERIODIC:
+        out = analyse_periodic(res, block_s, show=show)
+    elif wave == "multisine":
+        out = analyse_multisine(res, show)
+    else:
+        out = analyse_chirp(res, show)
+    _leaf_note(res.run, res.plan.lo, res.plan.hi)
+    return out
+
+
+def _leaf_note(run, lo, hi):
+    """The leaf dark channel is the light check only when it sees the light well: with nothing in
+    front of the head it gets a few counts (AmbitV003, office: ≈ 7 counts over 0–254 mA, 2.4 counts
+    noise per sample), its relative gain divides by that small level and swings with any baseline
+    drift (a sweep point read 0.46 ± 1.6 there; on the reference paper the check reads 0.995–1.000)."""
+    a, y = run.act, run.col("leaf")
+    if len(y) < 10 or np.ptp(a) <= 0:
+        return
+    fit = np.polyfit(a, y, 1)
+    span = abs(fit[0]) * (hi - lo)
+    if span < LEAF_MIN_COUNTS:
+        noise = np.std(y - np.polyval(fit, a))
+        print(f"note: the leaf (dark) channel sees only {span:.0f} counts of the light ({noise:.1f} counts of noise "
+              f"per sample): its gain/phase check is noise-limited here (nothing in front of the head?)")
+
+
+def _head_line(rep):
+    p, h = rep.plan, rep.head
+    end = "interrupted" if h.get("interrupted") else "complete" if h.get("rc") == 0 else f"rc {h.get('rc')}"
+    gaps = (f", {len(rep.gaps_s)} gaps of {1e3 * np.median(rep.gaps_s):.0f} ms" if len(rep.gaps_s) else ", no gap")
+    lost = (f"; {rep.lost} samples lost in transfer: {len(rep.dropped)} repetitions left out" if rep.dropped else "")
+    return (f"{p.title}: {rep.count} x {rep.n} samples at {p.fs:.1f} Hz, {rep.t_end_s:.1f} s ({end}{gaps}{lost})")
+
+
+def analyse_periodic(rep, block_s=2.0, harmonics=(1, 2, 3), show=True):
+    """Lock-in over every complete period at once (with a drift term) for F, s630, r630 and the
+    leaf dark channel (the timing check: gain ≈ 1, phase ≈ 0°); ± = standard error from the spread
+    of blocks of ≈ block_s seconds (whole periods). Figure: the mean period (± sd over periods) and
+    F's gain and phase per block over the run."""
+    p = rep.plan
+    k = rep.count
+    if not k:
+        raise ValueError("no complete period was measured")
+    whole = _part(rep.run, 0, k * rep.n)
+    ppb = max(1, int(round(block_s * p.f)))
+    nb = k // ppb
+    out = {"f": p.f, "periods": k, "fs": p.fs, "blocks": nb, "channels": {}}
+    print(_head_line(rep))
+    print(f"lock-in over all {k} periods (gain = relative modulation / the light's; phase + = leads the light; "
+          f"± = standard error over {nb} blocks of {ppb} period{'s' * (ppb > 1)}):")
+    t_blk, blocks = [], {}
+    for label, get, zoh in CHANNELS:
+        li = lockin(whole, p.f, get(whole), harmonics, zoh)
+        g, ph = li[1]["gain_rel"], li[1]["phase_deg"]
+        g_se = ph_se = float("nan")
+        if nb >= 2:
+            bl = []
+            for i in range(nb):
+                part = _part(whole, i * ppb * rep.n, (i + 1) * ppb * rep.n)
+                bl.append(lockin(part, p.f, get(part), (1,), zoh)[1])
+            gb = np.array([d["gain_rel"] for d in bl])
+            phb = np.array([d["phase_deg"] for d in bl])
+            g_se = gb.std(ddof=1) / math.sqrt(nb)
+            ph_se = circ_stats(phb)[1] / math.sqrt(nb)
+            blocks[label] = (gb, phb)
+        out["channels"][label] = {"gain": g, "gain_se": g_se, "phase_deg": ph, "phase_se": ph_se,
+                                  **{f"h{h}": (li[h]["gain_rel"], li[h]["phase_deg"]) for h in harmonics if h != 1}}
+        harm = "   ".join(f"h{h} {li[h]['gain_rel']:.4f} @ {li[h]['phase_deg']:+7.1f}°" for h in harmonics if h != 1)
+        print(f"  {label:12s} gain {g:.5f} ± {g_se:.5f}   phase {ph:+8.2f} ± {ph_se:.2f}°   {harm}")
+    if nb >= 2:                     # block mid-times on the run's clock (a left-out repetition is a gap)
+        t_blk = whole.t[np.minimum(((np.arange(nb) + 0.5) * ppb * rep.n).astype(int), len(whole.t) - 1)]
+    out["block_t_s"], out["blocks_F"] = t_blk, blocks.get("F")
+    if not show:
+        return out
+    fig = plt.figure(figsize=(13, 8), layout="constrained")
+    gs = fig.add_gridspec(4, 2, width_ratios=[1.6, 1])
+    ax = [fig.add_subplot(gs[0, 0])]
+    ax += [fig.add_subplot(gs[i, 0], sharex=ax[0]) for i in range(1, 4)]
+    t = np.arange(rep.n) * p.period_us / 1e3
+    ax[0].stairs(p.levels, np.append(t, rep.n * p.period_us / 1e3), color="k", lw=0.9, baseline=None)
+    ax[0].set_ylabel("actinic [mA]")
+    ax[0].set_title(f"{p.title}: mean of {k} periods (band ± 1 sd over periods)", fontsize=9)
+    for a, (key, label, col) in zip(ax[1:], (("F", "F = s630/r630", "C0"), ("s630", "s630", "C1"),
+                                             ("r630", "r630", "C2"))):
+        y = rep.stack(key)
+        m, s = y.mean(axis=0), y.std(axis=0)
+        a.plot(t, m, color=col, lw=1)
+        a.fill_between(t, m - s, m + s, color=col, alpha=0.2, lw=0)
+        a.set_ylabel(label)
+    ax[-1].set_xlabel("time in the period [ms] (sample k at its edge)")
+    if nb >= 2:
+        gb, phb = blocks["F"]
+        a1, a2 = fig.add_subplot(gs[0:2, 1]), fig.add_subplot(gs[2:4, 1])
+        a1.plot(t_blk, gb, ".-", ms=3, lw=0.8)
+        a1.axhline(out["channels"]["F"]["gain"], color="k", lw=0.8, ls="--", label="all periods")
+        a1.set_title(f"F gain at {p.f:.4g} Hz per block of {ppb * rep.n * p.period_us / 1e6:.2g} s", fontsize=9)
+        a1.legend(fontsize=8)
+        a2.plot(t_blk, np.degrees(np.unwrap(np.radians(phb))), ".-", ms=3, lw=0.8, color="C3")
+        a2.set_title("F phase [deg] per block (+ = leads the light; unwrapped)", fontsize=9)
+        a2.set_xlabel("time since start [s]")
+    plt.show()
+    return out
+
+
+def analyse_multisine(rep, show=True):
+    """Transfer function at the tones from the mean table (periodic average: noise falls as
+    1/√count, tones keep their amplitude), ± = standard error from the spread over repetitions; F
+    and the leaf dark channel (the timing check). Figure: gain, phase, and the spectrum of F
+    (excited vs non-excited bins: noise floor and distortion)."""
+    p = rep.plan
+    if not rep.count:
+        raise ValueError("no complete table was measured")
+    mean = rep.mean()
+    _, H = tf_multisine(mean, p.tones)
+    _, HL = tf_multisine(mean, p.tones, y=dark(mean, "leaf"), zoh=False)
+    g_se = ph_se = np.full(len(p.tones), np.nan)
+    if rep.count >= 2:
+        Hs = np.array(rep.per_rep(lambda r: tf_multisine(r, p.tones)[1]))
+        g_se = np.abs(Hs).std(axis=0, ddof=1) / math.sqrt(rep.count)
+        ph_se = circ_stats(np.degrees(np.angle(Hs)), axis=0)[1] / math.sqrt(rep.count)
+    ph = np.degrees(np.unwrap(np.angle(H)))
+    phl = np.degrees(np.angle(HL))
+    print(_head_line(rep))
+    print(f"transfer function at the tones (mean of {rep.count} tables; ± = standard error over the tables):")
+    print(f"  {'f [Hz]':>8s}  {'F gain':>17s}  {'F phase':>17s}  {'leaf gain':>9s}  {'leaf phase':>10s}")
+    for i, f in enumerate(p.tones):
+        print(f"  {f:8.4g}  {abs(H[i]):.5f} ± {g_se[i]:.5f}  {ph[i]:+8.2f} ± {ph_se[i]:5.2f}°  {abs(HL[i]):9.4f}  "
+              f"{phl[i]:+9.2f}°")
+    out = {"tones": p.tones, "H": H, "gain_se": g_se, "phase_se": ph_se, "H_leaf": HL}
+    if not show:
+        return out
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
+    ax[0].errorbar(p.tones, np.abs(H), g_se, fmt="o-", capsize=3, label="F")
+    ax[0].plot(p.tones, np.abs(HL), "x--", label="leaf dark")
+    ax[0].set(xscale="log", yscale="log", xlabel="Hz", title="|H| = relative modulation / the light's")
+    ax[1].errorbar(p.tones, ph, ph_se, fmt="o-", capsize=3, label="F")
+    ax[1].plot(p.tones, phl, "x--", label="leaf dark")
+    ax[1].set(xscale="log", xlabel="Hz", title="phase [deg] (+ = leads the light; F unwrapped)")
+    r = mean
+    k = np.arange(len(r.F))
+    Y = np.abs(np.fft.rfft(r.F - np.polyval(np.polyfit(k, r.F, 1), k))) * 2 / len(r.F) / r.F.mean()
+    A = np.abs(np.fft.rfft(r.act - r.act.mean())) * 2 / len(r.act) / r.act.mean()
+    fax = np.fft.rfftfreq(len(r.F), r.T)
+    top = min(len(fax) - 1, int(p.bins[-1] * 1.3) + 2)
+    other = np.setdiff1d(np.arange(1, top), p.bins)
+    ax[2].semilogy(fax[other], Y[other], ".", ms=3, color="0.6", label="F, non-excited bins")
+    ax[2].semilogy(fax[p.bins], Y[p.bins], "o", label="F, tones")
+    ax[2].semilogy(fax[p.bins], A[p.bins], "k^", label="light, tones")
+    ax[2].set(xlabel="Hz", ylabel="|X| / mean", title=f"spectra of the mean of {rep.count} tables")
+    for a in ax:
+        a.legend(fontsize=7)
+    fig.suptitle(p.title, fontsize=10)
+    fig.tight_layout()
+    plt.show()
+    return out
+
+
+def analyse_chirp(rep, show=True):
+    """Transfer function from the mean sweep (log-binned FFT ratio over the analysis band), ± =
+    standard error from the spread over sweeps; F and the leaf dark channel. A chirp never lets a
+    slowly adapting response reach a periodic steady state: the result depends on sweep rate and
+    direction; stepped sines/squares are the reference for the slow band."""
+    p = rep.plan
+    if not rep.count:
+        raise ValueError("no complete sweep was measured")
+    lo_b, hi_b = p.analysis_band
+    mean = rep.mean()
+    f, H = tf_chirp(mean, lo_b, hi_b)
+    fl, HL = tf_chirp(mean, lo_b, hi_b, y=dark(mean, "leaf"), zoh=False)
+    g_se = ph_se = np.full(len(f), np.nan)
+    if rep.count >= 2:
+        Hs = [tf_chirp(rep.rep(r), lo_b, hi_b)[1] for r in range(rep.count)]
+        if all(len(h) == len(f) for h in Hs):
+            Hs = np.array(Hs)
+            g_se = np.abs(Hs).std(axis=0, ddof=1) / math.sqrt(rep.count)
+            ph_se = circ_stats(np.degrees(np.angle(Hs)), axis=0)[1] / math.sqrt(rep.count)
+    ph = np.degrees(np.unwrap(np.angle(H)))
+    print(_head_line(rep))
+    print(f"transfer function {lo_b:.3g}–{hi_b:.3g} Hz from the mean of {rep.count} sweeps "
+          f"({len(f)} log bins; ± = standard error over the sweeps):")
+    for i in range(0, len(f), max(1, len(f) // 8)):
+        print(f"  {f[i]:8.3g} Hz   F gain {abs(H[i]):.5f} ± {g_se[i]:.5f}   phase {ph[i]:+8.2f} ± {ph_se[i]:.2f}°   "
+              f"leaf gain {abs(HL[i]):.4f} @ {np.degrees(np.angle(HL[i])):+.2f}°")
+    out = {"f": f, "H": H, "gain_se": g_se, "phase_se": ph_se, "f_leaf": fl, "H_leaf": HL}
+    if not show:
+        return out
+    fig = plt.figure(figsize=(14, 6.5), layout="constrained")
+    gs = fig.add_gridspec(2, 2, width_ratios=[1.4, 1])
+    a0 = fig.add_subplot(gs[0, 0])
+    a1 = fig.add_subplot(gs[1, 0], sharex=a0)
+    t = mean.t
+    a0.step(t, mean.act, where="post", color="k", lw=0.7)
+    a0.set(ylabel="actinic [mA]", title=f"{p.title}: mean of {rep.count} sweeps")
+    a1.plot(t, mean.F, lw=0.6, color="C0")
+    a1.set(ylabel="F = s630/r630", xlabel="time in the sweep [s]")
+    a2, a3 = fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, 1])
+    a2.errorbar(f, np.abs(H), g_se, fmt="o-", ms=3, capsize=2, label="F")
+    a2.plot(fl, np.abs(HL), "x--", ms=3, label="leaf dark")
+    a2.set(xscale="log", yscale="log", title="|H| (log bins)")
+    a3.errorbar(f, ph, ph_se, fmt="o-", ms=3, capsize=2, label="F")
+    a3.plot(fl, np.degrees(np.angle(HL)), "x--", ms=3, label="leaf dark")
+    a3.set(xscale="log", xlabel="Hz", title="phase [deg] (+ = leads; F unwrapped)")
+    for a in (a2, a3):
+        a.legend(fontsize=7)
+    plt.show()
+    return out
+
+
+def analyse_sweep(res, show=True):
+    """Bode table and plot: mean ± sd over the complete sweeps (F and the leaf dark channel)."""
+    if not res.sweeps:
+        print("no complete sweep")
+        return None
+    m, s = bode_stats(res.sweeps)
+    n = len(res.sweeps)
+    print(f"stepped square sweep: {n} complete sweep(s){' (interrupted after)' if res.interrupted else ''}; "
+          f"mean ± sd over sweeps")
+    print(f"  {'f [Hz]':>8s}   {'F gain':>17s}  {'F phase':>17s}  {'leaf gain':>17s}  {'leaf phase':>16s}")
+    sd = (lambda v, fmt: f"± {v:{fmt}}") if n > 1 else (lambda v, fmt: "± " + "n/a".rjust(len(f"{v:{fmt}}")))
+    for r, e in zip(m, s):
+        print(f"  {r[0]:8.4g}   {r[1]:.5f} {sd(e[1], '.5f')}  {r[2]:+8.2f} {sd(e[2], '5.2f')}°  {r[3]:.4f} "
+              f"{sd(e[3], '.4f')}  {r[4]:+7.2f} {sd(e[4], '5.2f')}°")
+    if show:
+        fig = plt.figure(figsize=(9, 7))
+        draw_bode(fig, res.sweeps, None, "stepped square sweep")
+        plt.show()
+    return {"mean": m, "sd": s, "sweeps": n}
