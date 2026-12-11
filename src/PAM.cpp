@@ -1833,14 +1833,17 @@ static constexpr uint32_t kFmodMaxPeriodUs   = 60000000;   // 60 s per sample (m
 static constexpr int64_t  kFmodGuardUs       = 100;        // write done this long before the next edge
 static constexpr int64_t  kFmodWriteBudgetUs = 300;        // one write (≤ 150 µs measured) + guard + margin
 static constexpr int64_t  kFmodStartUs       = 2000;       // first edge after the warm-up
-// STREAM floor. Every period a stream can use is ≥ 3 ms, so the core light-sleeps through the
-// sequence (fmod_pick_quiet_mode) and the read-out is done kTrigQuietSleepCostUs +
-// kTrigReadBudgetUs after the edge. Then the write, then the sink's line, then the next edge.
-// The line must be out before the core sleeps again (a light-sleeping UART loses what is still
-// in its FIFO), so its whole transmission time sits inside the period. A floor that did not
+// STREAM floor. After the edge the sequence (the core light-sleeps through it, or waits in WFI),
+// the read-out, the write, then the sink's line, then the next edge. The line must be out before
+// the core can sleep again (a light-sleeping UART loses what is still in its FIFO) and before the
+// next sequence (the rows never go out while the ADPD measures), so its whole transmission time
+// sits inside the period. The read-out is done kFmodReadyUs[mode] after the edge; a stream uses
+// the quietest mode whose floor its period meets (light sleep at 115200 baud, where every stream
+// period is ≥ 8 ms; WFI for the short periods a faster console baud allows). A floor that did not
 // hold would show in late_us, never as a silent slip, but the rule is to refuse rather than
 // mistime (kTrigPlotMaxHz: arrun's plot sink at 200 Hz made every edge 1.4 ms late).
-static constexpr int64_t  kFmodReadyUs       = kTrigQuietSleepCostUs + kTrigReadBudgetUs;
+static constexpr int64_t  kFmodReadySleepUs  = kTrigQuietSleepCostUs + kTrigReadBudgetUs;
+static constexpr int64_t  kFmodReadyWfiUs    = (int64_t) kTrigQuietWfiUs + kTrigReadBudgetUs;
 // FAR-RED treatment slots ts3..ts8 (conf_slow_FR_1 -> preset_config_4): one 200 µs LED pulse
 // (LED_PULSE width register, 1 µs units) per repeat, `reps` repeats per slot, an 8-bit
 // register. The whole sequence follows trig_farred_sequence_us() (bench model + 10 % for the
@@ -1957,21 +1960,35 @@ static uint32_t fmod_fr_train_us(uint8_t reps){
 }
 
 // When, after an edge, the actinic write may start, as the floor counts it: not before
-// wdelay_us; for a stream not before the read-out is surely done; with far-red not before the
-// train has ended.
-static int64_t fmod_write_start_us(const fmod_params_t& p, uint8_t fr_reps){
+// wdelay_us; for a stream not before the read-out is surely done in quiet mode `quiet`; with
+// far-red not before the train has ended.
+static int64_t fmod_write_start_us(const fmod_params_t& p, uint8_t fr_reps, TrigQuietMode quiet){
   int64_t t = (int64_t) p.wdelay_us;
-  if (p.out == FMOD_OUT_STREAM && t < kFmodReadyUs) t = kFmodReadyUs;
+  const int64_t ready = (quiet == TRIG_QUIET_SLEEP) ? kFmodReadySleepUs : kFmodReadyWfiUs;
+  if (p.out == FMOD_OUT_STREAM && t < ready) t = ready;
   if (fr_reps && t < trig_farred_sequence_us(fr_reps)) t = trig_farred_sequence_us(fr_reps);
   return t;
 }
 
-// Shortest period these options accept: write start + one write and its guard + the sink's
-// line. Without stream and far-red this is the original check, wdelay + write budget ≤ period.
-static int64_t fmod_floor_us(const fmod_params_t& p, uint8_t fr_reps){
-  int64_t f = fmod_write_start_us(p, fr_reps) + kFmodWriteBudgetUs;
+// Shortest period these options accept in quiet mode `quiet`: write start + one write and its
+// guard + the sink's line. Without stream and far-red this is the original check, wdelay + write
+// budget ≤ period (the quiet mode only matters to a stream).
+static int64_t fmod_floor_us(const fmod_params_t& p, uint8_t fr_reps, TrigQuietMode quiet){
+  int64_t f = fmod_write_start_us(p, fr_reps, quiet) + kFmodWriteBudgetUs;
   if (p.out == FMOD_OUT_STREAM) f += (int64_t) p.sink_us;
   return f < (int64_t) kFmodMinPeriodUs ? (int64_t) kFmodMinPeriodUs : f;
+}
+// The shortest period of any mode: what a refusal reports and the far-red repeats are fitted to.
+// A stream's WFI floor (its sleep floor is longer); otherwise mode-independent.
+static int64_t fmod_floor_us(const fmod_params_t& p, uint8_t fr_reps){
+  return fmod_floor_us(p, fr_reps, TRIG_QUIET_WFI);
+}
+
+// A stream sleeps through the sequence when its period meets the sleep floor (the band
+// fmod_pick_quiet_mode would choose is then always met: that floor is ≥ 1400 µs), else WFI.
+static TrigQuietMode fmod_stream_quiet_mode(const fmod_params_t& p, uint8_t fr_reps){
+  return ((int64_t) p.period_us >= fmod_floor_us(p, fr_reps, TRIG_QUIET_SLEEP)) ? TRIG_QUIET_SLEEP
+                                                                                : TRIG_QUIET_WFI;
 }
 
 // Far-red on for the stored samples only. The warm-up ran with num_ts(3), so the leaf gets no
@@ -2042,9 +2059,13 @@ int fmod_run(const fmod_params_t& p, bool allow_interrupt, const fmod_sink_t* si
     g_fmod.sums = new (std::nothrow) uint64_t[(size_t) n * values]();
     if (g_fmod.sums == NULL) return info.rc = FMOD_NOMEM;
   }
-  info.quiet = (uint8_t) fmod_pick_quiet_mode((int64_t) p.period_us);
+  info.quiet = (uint8_t)((p.out == FMOD_OUT_STREAM) ? fmod_stream_quiet_mode(p, fr_reps)
+                                                    : fmod_pick_quiet_mode((int64_t) p.period_us));
   // From here on a stream's host has seen its header and is owed a complete reply.
-  if (p.out == FMOD_OUT_STREAM && sink->begin) sink->begin(sink->ctx);
+  if (p.out == FMOD_OUT_STREAM && sink->begin && !sink->begin(sink->ctx)){
+    fmod_free_arrays();
+    return info.rc = FMOD_ABORTED;
+  }
   if (!act_fast_begin(g_fmod.table[0])) return info.rc = FMOD_AS7341;
 
   const uint8_t* table = g_fmod.table;

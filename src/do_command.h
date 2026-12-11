@@ -185,14 +185,64 @@ static void console_fmod_dump(void){
   Serial.flush();
 }
 
+// ── Fast reply baud (frun / fdump option) ──────────────────────────────────────────────────
+// UART0 stays at 115200: the Ambyte wire, the boot banner and every other verb. A frun or fdump
+// that asks for `baud` runs only its own reply at that speed, so a stream can go several times
+// faster and a stored run's rows come back in a fraction of the time. Handshake, because the
+// host can only change its port once it knows: the device prints "frun_baud: <baud>" at 115200,
+// switches, and waits up to kBaudAckMs for 'G' at the new speed (any other byte is dropped).
+// No 'G': back to 115200, "ERROR frun_baud <baud>", and the reply goes on at 115200 (a stream is
+// called off before any light: its rows were budgeted for the faster line). After the reply's
+// last line the device flushes and returns to 115200; the host switches back once it has read
+// that line. A host that vanishes during an open-ended stream: any byte, at any baud, aborts the
+// run, and the device ends up at 115200 again. A stored or averaged run switches only after the
+// run (the measurement never waits on the host); a refusal before any sample never switches.
+static constexpr uint32_t kConsoleBaud  = 115200;
+static constexpr uint32_t kReplyBaudMax = 4000000;   // CH9102 bridge limit (the C3 UART does 5 M)
+static constexpr uint32_t kBaudAckMs    = 2000;
+static uint32_t g_reply_baud = kConsoleBaud;          // the speed the current reply runs at
+
+static bool console_baud_up(uint32_t baud){
+  if (baud == kConsoleBaud || baud == g_reply_baud) return true;
+  Serial.printf("frun_baud: %u\n", (unsigned) baud);
+  Serial.flush();
+  Serial.updateBaudRate(baud);
+  while (Serial.available() > 0) Serial.read();
+  const uint32_t t0 = millis();
+  while (millis() - t0 < kBaudAckMs){
+    if (Serial.available() > 0 && Serial.read() == 'G'){
+      g_reply_baud = baud;
+      return true;
+    }
+    delay(1);
+  }
+  Serial.updateBaudRate(kConsoleBaud);
+  delay(5);
+  while (Serial.available() > 0) Serial.read();
+  Serial.printf("ERROR frun_baud %u\n", (unsigned) baud);
+  Serial.flush();
+  return false;
+}
+
+static void console_baud_down(void){
+  if (g_reply_baud == kConsoleBaud) return;
+  Serial.flush();                       // the last line has left the FIFO and the shift register
+  Serial.updateBaudRate(kConsoleBaud);
+  g_reply_baud = kConsoleBaud;
+}
+
 // ── STREAM sink: the header before any light, then one row per sample as it is acquired ──
-// Each row is flushed before the engine lets the core light-sleep again (a sleeping UART
-// loses what is still in its FIFO), as arrun's plot sink does (pam_store_type1_sample).
+// Each row is flushed before the sink returns: the core may light-sleep next (a sleeping UART
+// loses what is still in its FIFO), as arrun's plot sink does (pam_store_type1_sample), and the
+// next ADPD sequence never runs while the console line toggles.
 struct console_stream_ctx_t {
   bool begun;     // the header went out: the reply must end with the summary block
+  uint32_t baud;  // reply speed (handshake in begin)
 };
 
-static void console_stream_begin(void* ctx){
+static bool console_stream_begin(void* ctx){
+  console_stream_ctx_t* c = (console_stream_ctx_t*) ctx;
+  if (!console_baud_up(c->baud)) return false;
   const fmod_info_t& f = fmod_info();
   Serial.printf("frun_stream: n=%u repeats=%u total=%u period_us=%u slots=%u wdelay_us=%u persist=%u quiet=%u "
                 "crc=%08x farred=%u fr_reps=%u fr_train_us=%u fr_on=%.4f floor_us=%u sink_us=%u\n",
@@ -201,7 +251,8 @@ static void console_stream_begin(void* ctx){
                 (unsigned) f.fr_train_us, (double) f.fr_on, (unsigned) f.floor_us, (unsigned) f.sink_us);
   Serial.println(f.values == 8 ? kFmodCsv8 : kFmodCsv6);
   Serial.flush();
-  ((console_stream_ctx_t*) ctx)->begun = true;
+  c->begun = true;
+  return true;
 }
 
 static void console_stream_sample(void* ctx, uint32_t k, uint16_t act_ma, int32_t late_us, int32_t w_us,
@@ -213,7 +264,7 @@ static void console_stream_sample(void* ctx, uint32_t k, uint16_t act_ma, int32_
   Serial.flush();
 }
 
-// The time one streamed row may take: its longest possible length at 115200 baud (10 bits per
+// The time one streamed row may take: its longest possible length at the reply baud (10 bits per
 // character) plus the formatting and the call. Longest row: the last index (10 digits when the
 // run is open-ended), act_mA (≤ 3), late_us (5: a run that keeps time stays below 100 µs, and
 // one that does not shows it in late_us anyway), w_us (6: the write ends within the far-red
@@ -221,18 +272,17 @@ static void console_stream_sample(void* ctx, uint32_t k, uint16_t act_ma, int32_
 // digits (24-bit FIFO samples), the commas and CRLF. It must not depend on the period: the
 // engine adds it to the period floor, and a host that asks for the floor must get one it can
 // then run at. A stream that cannot keep its grid is refused instead of run late.
-static constexpr uint32_t kStreamBaud   = 115200;
 static constexpr uint32_t kStreamCallUs = 200;
 static uint8_t console_dec_digits(uint32_t v){
   uint8_t d = 1;
   while (v >= 10){ v /= 10; d++; }
   return d;
 }
-static uint32_t console_stream_row_us(uint32_t total, uint32_t wdelay_us, uint8_t values){
+static uint32_t console_stream_row_us(uint32_t total, uint32_t wdelay_us, uint8_t values, uint32_t baud){
   const uint32_t w_max = wdelay_us > 999000 ? wdelay_us + 1000 : 999999;
   const uint32_t chars = (total ? console_dec_digits(total - 1) : 10) + 1 + 3 + 1 + 5 + 1 +
                          console_dec_digits(w_max) + (uint32_t) values * 9 + 2;
-  return (uint32_t)((uint64_t) chars * 10 * 1000000 / kStreamBaud) + kStreamCallUs;
+  return (uint32_t)((uint64_t) chars * 10 * 1000000 / baud) + kStreamCallUs;
 }
 
 // An optional trailing argument: false when absent (no token, or an empty one, so a host can
@@ -250,12 +300,23 @@ static bool console_opt_ulong(unsigned long* v, bool* ok){
   return true;
 }
 
-// frun,<period_us>[,<slots 2|3>][,<wdelay_us>][,<persist 0|1>][,<repeats>][,<out 0|1|2>][,<farred 0|1>]
+// The optional reply baud: absent or 0 = 115200 (no switch); otherwise 115200..kReplyBaudMax.
+static bool console_opt_baud(unsigned long* baud, bool* ok){
+  const bool has = console_opt_ulong(baud, ok);
+  if (has && *baud == 0) *baud = kConsoleBaud;
+  if (has && (*baud < kConsoleBaud || *baud > kReplyBaudMax)) *ok = false;
+  return has;
+}
+
+// frun,<period_us>[,<slots 2|3>][,<wdelay_us>][,<persist 0|1>][,<repeats>][,<out 0|1|2>][,<farred 0|1>][,<baud>]
 //   repeats  plays of the table (default 1); 0 = until the host aborts (out 1 or 2 only)
 //   out      0 store (default, ≤ 1999 samples, printed after the run), 1 stream (one row per
 //            sample as it is acquired), 2 average (one row of sums per table position)
 //   farred   1 = far-red treatment slots on, at the far-red current of set_currents; needs slots
 //            3 (slots 0 then means 3)
+//   baud     reply speed (default / 0: 115200): "frun_baud:" handshake (above), then the reply at
+//            that speed and back to 115200 after its last line. A stream's floor counts its rows
+//            at this speed.
 // Refusals before any sample answer one "ERROR frun <rc>" line (with the shortest accepted
 // period when a new argument was given); an aborted or failed run still dumps what it got.
 // Abort: any byte from the host ('\n' recommended, it is ignored by the console), repeated
@@ -266,17 +327,20 @@ static void console_frun(void){
   const long slots   = Serial_Input_Long(",", 10);
   const long wdelay  = Serial_Input_Long(",", 10);
   const long persist = Serial_Input_Long(",", 10);
-  unsigned long repeats = 1, out = FMOD_OUT_STORE, farred = 0;
+  unsigned long repeats = 1, out = FMOD_OUT_STORE, farred = 0, baud = kConsoleBaud;
   bool ok = true;
   const bool has_repeats = console_opt_ulong(&repeats, &ok);
   const bool has_out     = console_opt_ulong(&out, &ok);
   const bool has_farred  = console_opt_ulong(&farred, &ok);
-  const bool ext = has_repeats || has_out || has_farred;
+  const bool has_baud    = console_opt_baud(&baud, &ok);
+  const bool ext = has_repeats || has_out || has_farred || has_baud;
   if (period <= 0 || slots < 0 || slots > 3 || wdelay < 0 || persist < 0 || persist > 1 ||
       !ok || out > FMOD_OUT_AVERAGE || farred > 1 || repeats > UINT32_MAX){
     if (ext){
       Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld repeats=%lu out=%lu "
-                    "farred=%lu\n", (int) FMOD_BAD_ARG, period, slots, wdelay, persist, repeats, out, farred);
+                    "farred=%lu", (int) FMOD_BAD_ARG, period, slots, wdelay, persist, repeats, out, farred);
+      if (has_baud) Serial.printf(" baud=%lu", baud);
+      Serial.println();
     }else{
       Serial.printf("ERROR frun %d period_us=%ld slots=%ld wdelay_us=%ld persist=%ld\n", (int) FMOD_BAD_ARG,
                     period, slots, wdelay, persist);
@@ -295,13 +359,14 @@ static void console_frun(void){
   if (p.out == FMOD_OUT_STREAM){
     const uint64_t total = (uint64_t) fmod_table_total() * p.repeats;
     p.sink_us = console_stream_row_us(total > UINT32_MAX ? 0 : (uint32_t) total, p.wdelay_us,
-                                      (uint8_t)(p.slots == 3 ? 8 : 6));
+                                      (uint8_t)(p.slots == 3 ? 8 : 6), (uint32_t) baud);
   }
-  console_stream_ctx_t ctx = { false };
+  console_stream_ctx_t ctx = { false, (uint32_t) baud };
   const fmod_sink_t sink = { console_stream_begin, console_stream_sample, &ctx };
   const int rc = fmod_run(p, true, &sink);
   if (ctx.begun){             // a stream: header and rows are out, the summary closes it
     console_fmod_dump();
+    console_baud_down();
     return;
   }
   if (rc != FMOD_OK && fmod_info().got == 0){
@@ -313,7 +378,24 @@ static void console_frun(void){
     Serial.flush();
     return;
   }
+  console_baud_up((uint32_t) baud);      // refused by the host: the reply goes out at 115200
   console_fmod_dump();
+  console_baud_down();
+}
+
+// fdump[,<baud>]: the last result block again, at that reply speed (handshake as frun).
+static void console_fdump(void){
+  unsigned long baud = kConsoleBaud;
+  bool ok = true;
+  console_opt_baud(&baud, &ok);
+  if (!ok){
+    Serial.printf("ERROR fdump %d baud=%lu\n", (int) FMOD_BAD_ARG, baud);
+    Serial.flush();
+    return;
+  }
+  console_baud_up((uint32_t) baud);
+  console_fmod_dump();
+  console_baud_down();
 }
 
 void do_command(char *choose){
@@ -552,12 +634,12 @@ void do_command(char *choose){
       console_fwav();
       break;
 
-    case hash("frun"):      // frun,<period_us>[,<slots>][,<wdelay_us>][,<persist>][,<repeats>][,<out>][,<farred>]
+    case hash("frun"):      // frun,<period_us>[,<slots>][,<wdelay_us>][,<persist>][,<repeats>][,<out>][,<farred>][,<baud>]
       console_frun();
       break;
 
-    case hash("fdump"):     // re-print the last frun result block
-      console_fmod_dump();
+    case hash("fdump"):     // fdump[,<baud>]: re-print the last frun result block
+      console_fdump();
       break;
 
 #ifdef AMBIT_DIAG_TRIGGER

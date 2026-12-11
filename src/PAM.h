@@ -124,11 +124,13 @@ struct fmod_params_t {
 };
 // STREAM sink. begin() runs once after the arguments are accepted and before any light is
 // switched on (fmod_info() already holds the run's parameters, far-red repeats and floor); from
-// then on the adapter owes the host a complete reply whatever rc turns out to be. sample() runs
-// right after sample k's level write, with that write's completion in w_us. It must have finished
-// all of its I/O when it returns — the core light-sleeps next and a sleeping UART loses bytes.
+// then on the adapter owes the host a complete reply whatever rc turns out to be. begin()
+// returning false (the adapter lost its host, e.g. a baud handshake went unanswered) ends the run
+// with FMOD_ABORTED before any light, and the adapter owes nothing more. sample() runs right after
+// sample k's level write, with that write's completion in w_us. It must have finished all of its
+// I/O when it returns — the core may light-sleep next and a sleeping UART loses bytes.
 struct fmod_sink_t {
-    void (*begin)(void* ctx);
+    bool (*begin)(void* ctx);
     void (*sample)(void* ctx, uint32_t k, uint16_t act_ma, int32_t late_us, int32_t w_us,
                    const uint32_t* raw, uint8_t values);
     void* ctx;
@@ -139,7 +141,8 @@ struct fmod_info_t {
     uint32_t got = 0;            // samples acquired (stored, streamed or accumulated)
     uint8_t  slots = 2;          // 2: sun,leaf,s_dark,s_lit,r_dark,r_lit   3: + s730,r730
     uint8_t  values = 6;         // raw words per sample
-    uint8_t  quiet = 0;          // TrigQuietMode used (0 busy, 1 wfi, 2 light sleep)
+    uint8_t  quiet = 0;          // TrigQuietMode used (0 busy, 1 wfi, 2 light sleep; a stream: the
+                                 // quietest whose floor the period meets)
     uint32_t period_us = 0;
     uint32_t wdelay_us = 0;      // earliest write time after an edge (0 = right after the read-out)
     uint32_t writes = 0, write_errors = 0, write_min_us = 0, write_max_us = 0;
