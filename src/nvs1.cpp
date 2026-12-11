@@ -1,5 +1,6 @@
 #include "nvs1.h"
 #include "src/mlx90632/u_mlx.h"
+#include "src/as7341/spec_meas.h"
 #include <Preferences.h>
 #include "nvs.h"
 #include <cmath>
@@ -23,6 +24,7 @@ static const char *const SPEC_SENS_KEY = "spec_sens";
 static const char *const PAR_WEIGHT_KEY = "par_w";
 static const char *const PAR_SLOPE_KEY = "par_slope";
 static const char *const PAR_INTERCEPT_KEY = "par_icept";
+static const char *const SPEC_EXPOSURE_KEY = "spec_exp";
 
 // Largest blob this module reads or writes: one ten-element float vector.
 // Bounds the readback buffer in save_calibration_blob() so it can stay on stack.
@@ -165,6 +167,17 @@ esp_err_t save_par_intercept(float value){
         ambit_spec_calibration.par_intercept = value;
         ambit_spec_tier3_stored = true;   // cmd 35 flags bit9
     }
+    return err;
+}
+
+/* Four bytes, byte-explicit (encode_spec_exposure), so the stored layout does
+ * not depend on how the compiler pads SpecExposure. */
+esp_err_t save_spec_exposure(const ambit_calibration::SpecExposure &exposure){
+    if (!ambit_calibration::valid_configured_spec_exposure(exposure)) return ESP_ERR_INVALID_ARG;
+    uint8_t blob[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+    ambit_calibration::encode_spec_exposure(exposure, blob);
+    const esp_err_t err = save_calibration_blob(SPEC_EXPOSURE_KEY, blob, sizeof(blob));
+    if (err == ESP_OK) spec_exposure_set(exposure);
     return err;
 }
 
@@ -319,9 +332,27 @@ static void load_spec_calibration(){
     preferences.end();
 }
 
+static void load_spec_exposure(){
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("config", NVS_READONLY, &handle);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return;
 
+    if (err == ESP_OK){
+        uint8_t scratch[ambit_calibration::SPEC_EXPOSURE_BLOB_BYTES] = {0};
+        size_t size = sizeof(scratch);
+        err = nvs_get_blob(handle, SPEC_EXPOSURE_KEY, scratch, &size);
+        nvs_close(handle);
 
+        if (err == ESP_OK && size == sizeof(scratch) &&
+            spec_exposure_set(ambit_calibration::decode_spec_exposure(scratch))) return;
 
+        // A live reload can lose access to NVS temporarily. Fall back only if
+        // we know the key is missing or unusable, and keep the active value on I/O errors.
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND &&
+            err != ESP_ERR_NVS_TYPE_MISMATCH && err != ESP_ERR_NVS_INVALID_LENGTH) return;
+    }
+    spec_exposure_set(ambit_calibration::SPEC_EXPOSURE_DEFAULT);
+}
 
 void load_info_from_nvs(bool print){
     load_metadata();
@@ -330,6 +361,7 @@ void load_info_from_nvs(bool print){
     }
     load_calibration_info();
     load_spec_calibration();
+    load_spec_exposure();
     if (print){
         // print all ambit_calibration_local
         Serial.printf("Calibration: Name:%s\tActinic:%f\tSpec:%f\tEmit:%f\tSun:%f\tTemp_offset:%f\tTemp_slope:%f\n", ambit_calibration_local.ambit_name, ambit_calibration_local.actinic_coef, ambit_calibration_local.spec_coef, ambit_calibration_local.mlx_emissivity, ambit_calibration_local.sun_coef, ambit_calibration_local.temp_offset, ambit_calibration_local.temp_slope);

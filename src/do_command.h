@@ -12,6 +12,7 @@
 #include "PAM.h"
 #include "core.h"
 #include "nvs1.h"
+#include "spec_exposure_args.h"
 #include <Preferences.h>
 
 int check_connections();
@@ -398,7 +399,7 @@ static void console_fdump(void){
   console_baud_down();
 }
 
-void do_command(char *choose){
+void do_command(char *choose, int delimiter){
 
     int setting;
   // char choose[50]; //buffer to hold commands
@@ -1081,6 +1082,66 @@ void do_command(char *choose){
         Serial.printf("\npar_slope:%.9g\npar_intercept:%.9g\n",
                       ambit_spec_calibration.par_slope,
                       ambit_spec_calibration.par_intercept);
+      }
+      break;
+
+      /* AS7341 exposure for cmd 35 and get_spec_raw: set_spec_exp,<gain>,<atime>,<astep>
+       * with gain as the as7341_gain_t ordinal, 0 = 0.5x ... 4 = 8x here (the
+       * configured bound in calibration_math.h; one-shots still reach 512x).
+       * Persisted in NVS. Same three-outcome reply as the calibration setters
+       * above, so a host must test for "saved and verified". cmd 31 and PAR /
+       * get_par keep the default exposure whatever is set here. */
+      case hash("set_spec_exp"):
+      {
+        ambit_calibration::SpecExposure exposure = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+        if (read_spec_exposure_args(Serial, delimiter, exposure) !=
+                ambit_calibration::SPEC_REQUEST_ONE_SHOT ||
+            !ambit_calibration::valid_configured_spec_exposure(exposure)){
+          Serial.println("Spectral exposure rejected");
+          break;
+        }
+        report_spec_save("Spectral exposure", save_spec_exposure(exposure));
+      }
+      break;
+
+      // The exposure in effect, which equals NVS until autogain exists. Older
+      // images answer BAD COMMAND, which a host reads as the default exposure.
+      case hash("get_spec_exp"):
+      {
+        const ambit_calibration::SpecExposure e = spec_exposure_get();
+        Serial.printf("spec_exp:%u,%u,%u\ntint_ms:%.3f\n",
+                      (unsigned) e.gain, (unsigned) e.atime, (unsigned) e.astep,
+                      (double) ambit_calibration::spec_tint_ms(e.atime, e.astep));
+      }
+      break;
+
+      /* Text mirror of cmd 35: get_spec_raw[,<gain>,<atime>,<astep>]. Without
+       * arguments it reads at the configured exposure; with them it is a
+       * one-shot, refused (flags bit 4, configured exposure used) unless all
+       * three parse and pass the shared bounds. Labelled lines, matched by
+       * label like get_spec_cal; flags and masks are decimal. */
+      case hash("get_spec_raw"):
+      {
+        ambit_calibration::SpecExposure one_shot = ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+        const ambit_calibration::SpecRequestKind request =
+            read_spec_exposure_args(Serial, delimiter, one_shot);
+
+        core_spectrum_t m;
+        core_read_spectrum(&m, request, &one_shot);
+
+        Serial.printf("exposure:%u,%u,%u,%u\n", (unsigned) m.raw.gain_low,
+                      (unsigned) m.raw.gain_high, (unsigned) m.raw.atime, (unsigned) m.raw.astep);
+        Serial.printf("flags:%u,%u,%u\n", (unsigned) m.flags, (unsigned) m.raw.sat_mask,
+                      (unsigned) m.tier.clip_mask);
+        Serial.print("raw:");
+        for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; ++i){
+          Serial.printf("%s%u", i ? "," : "", (unsigned) m.raw.raw[i]);
+        }
+        Serial.print("\nchan:");
+        for (uint8_t i = 0; i < ambit_calibration::SPEC_CHANNEL_COUNT; ++i){
+          Serial.printf("%s%.9g", i ? "," : "", (double) m.tier.chan[i]);
+        }
+        Serial.printf("\npar:%.9g\npar_tier2:%.9g\n", (double) m.tier.par, (double) m.tier.par_tier2);
       }
       break;
 

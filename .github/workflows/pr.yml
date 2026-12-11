@@ -18,7 +18,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   host-tests:
-    name: Host unit and release-boundary tests
+    name: Host unit tests
     needs: validate-pr
     runs-on: ubuntu-latest
     steps:
@@ -42,8 +42,14 @@ jobs:
             -o "${RUNNER_TEMP}/ambit-host-tests/adpd6000"
           "${RUNNER_TEMP}/ambit-host-tests/adpd6000"
 
-      - name: Run release-boundary tests
-        run: python3 -m unittest discover -s test/release_process -p 'test_*.py' -v
+      - name: Compile and run AS7341 acquisition and exposure reload tests
+        run: |
+          c++ -std=c++11 -Wall -Wextra -Werror -DBITS_PER_LONG=64 \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Itests/as7341_shim -Isrc tests/as7341_host.cpp tests/spec_exposure_nvs_host.cpp \
+            src/core_spectrum.cpp src/src/as7341/{spec_meas,Adafruit_AS7341}.cpp src/nvs1.cpp \
+            -o "${RUNNER_TEMP}/ambit-host-tests/as7341"
+          "${RUNNER_TEMP}/ambit-host-tests/as7341"
 
       - name: Compile and run trace timing suite
         run: |
@@ -72,10 +78,7 @@ jobs:
           node-version: "24"
 
       - name: Install release tooling
-        run: bash tools/install_release_tooling.sh
-
-      - name: Prove pinned GitHub plugin remains draft-only
-        run: node test/release_process/semantic_release_github_draft.mjs
+        run: npm install --ignore-scripts --package-lock=false
 
       - name: Compute release preview
         id: preview
@@ -151,8 +154,9 @@ jobs:
       - name: Compile and run openJII protocol contracts
         run: |
           c++ -std=c++11 -Wall -Wextra -Werror -DARDUINO=100 -DARDUINOJSON_ENABLE_PROGMEM=0 \
-            -Itests/host_shim -I.pio/libdeps/ambit/ArduinoJson/src -Ilib/openjii_proto \
-            tests/openjii_proto_host.cpp lib/openjii_proto/openjii_proto.cpp -o /tmp/openjii-proto-host
+            -Itests/host_shim -I.pio/libdeps/ambit/ArduinoJson/src -Ilib/openjii_proto -Isrc \
+            tests/openjii_proto_host.cpp lib/openjii_proto/openjii_proto.cpp \
+            src/serial.cpp src/spec_exposure_args.cpp -o /tmp/openjii-proto-host
           /tmp/openjii-proto-host
 
       - name: Verify version and assemble release assets

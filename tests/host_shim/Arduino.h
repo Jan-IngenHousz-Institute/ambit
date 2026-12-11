@@ -16,6 +16,7 @@ class String {
  public:
   String() {}
   String(const char* s) : s_(s ? s : "") {}
+  String(const char* s, size_t n) : s_(s, n) {}
   String(char c) : s_(1, c) {}
   String(const std::string& s) : s_(s) {}
 
@@ -81,6 +82,7 @@ class Printable {
 
 class Stream : public Print {
  public:
+  explicit operator bool() const { return true; }
   virtual int available() = 0;
   virtual int read() = 0;
   virtual int peek() = 0;
@@ -91,6 +93,8 @@ class Stream : public Print {
     return i;
   }
 };
+
+extern Stream& Serial;
 
 // Test-controlled clock so the idle-timeout branch is deterministic.
 extern uint32_t g_host_millis;

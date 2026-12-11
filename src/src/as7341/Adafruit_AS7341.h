@@ -90,7 +90,7 @@
 #define AS7341_ID 0x92    ///< AS7341_ID (unused)
 #define AS7341_STATUS                                                          \
   0x93 ///< Interrupt status registers. Indicates the occourance of an interrupt
-#define AS7341_ASTATUS_ 0x94   ///< AS7341_ASTATUS, same as 0x60 (unused)
+#define AS7341_ASTATUS_ 0x94   ///< Latches the following twelve ADC data bytes
 #define AS7341_CH0_DATA_L 0x95 ///< ADC Channel Data
 #define AS7341_CH0_DATA_H 0x96 ///< ADC Channel Data
 #define AS7341_CH1_DATA_L 0x97 ///< ADC Channel Data
@@ -249,7 +249,10 @@ typedef enum {
   AS7341_WAITING_DONE,  //
 } as7341_waiting_t;
 
-class Adafruit_AS7341;
+// All AS7341 deadlines are less than half the millis() rollover period away.
+inline bool as7341_before_deadline(uint32_t deadline) {
+  return (int32_t)(deadline - (uint32_t)millis()) > 0;
+}
 
 /*!
  *    @brief  Class that stores state and functions for interacting with
@@ -276,7 +279,7 @@ public:
 
   bool readAllChannels(void);
   bool readAllChannels(uint16_t *readings_buffer);
-  void delayForData(int waitTime = 0);
+  bool delayForData(int waitTime = 0);
   uint16_t readChannel(as7341_adc_channel_t channel);
   uint16_t getChannel(as7341_color_channel_t channel);
 
@@ -286,10 +289,10 @@ public:
 
   uint16_t detectFlickerHz(void);
 
-  void setup_F1F4_Clear_NIR(void);
-  void setup_F5F8_Clear_NIR(void);
+  bool setup_F1F4_Clear_NIR(void);
+  bool setup_F5F8_Clear_NIR(void);
 
-  void powerEnable(bool enable_power);
+  bool powerEnable(bool enable_power);
   bool enableSpectralMeasurement(bool enable_measurement);
 
   bool setHighThreshold(uint16_t high_threshold);
@@ -327,13 +330,14 @@ public:
   bool getGPIOValue(void);
   bool setGPIOValue(bool);
 
-   bool enableSMUX(void);
+  bool enableSMUX(uint32_t deadline = millis() + 1000U);
   bool enableFlickerDetection(bool enable_fd);
   void FDConfig(void);
   int8_t getFlickerDetectStatus(void);
   bool setSMUXCommand(as7341_smux_cmd_t command);
   void writeRegister(byte addr, byte val);
-  void setSMUXLowChannels(bool f1_f4);
+  bool setSMUXLowChannels(bool f1_f4, uint32_t deadline = millis() + 1000U);
+  bool readSpectralBank(uint16_t *readings, bool &analog_saturated, const uint32_t *deadline);
 
    Adafruit_I2CDevice *i2c_dev = NULL; ///< Pointer to I2C bus interface
 
@@ -347,6 +351,7 @@ protected:
 
 private:
  
+  bool waitForData(uint8_t &status, const uint32_t *deadline);
   uint16_t _channel_readings[12];
   as7341_waiting_t _readingState;
 };

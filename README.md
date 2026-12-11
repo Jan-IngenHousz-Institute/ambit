@@ -242,6 +242,45 @@ The field-facing paths apply the stored calibration consistently:
 Calibration acquisition and the raw PAR endpoints remain uncorrected on
 purpose: the Calibratron needs those raw observations to derive coefficients.
 
+### AS7341 exposure
+
+The spectral sensor's gain, ATIME and ASTEP are configurable for the three-tier
+reading (binary command 35 and the text/JSON `get_spec_raw` mirror). Tier 1
+divides each count by the nominal gain and integration time in the reply.
+A dim scene can use longer integration or higher gain to collect more counts.
+
+| command | reply |
+|---|---|
+| `set_spec_exp,<gain>,<atime>,<astep>` | `Spectral exposure saved and verified`, `Spectral exposure rejected`, or `Spectral exposure save failed: <err>`. Saves to the NVS key `spec_exp`. |
+| `get_spec_exp` | `spec_exp:<gain>,<atime>,<astep>` then `tint_ms:<ms>`; older images answer `BAD COMMAND` |
+| `get_spec_raw[,<gain>,<atime>,<astep>]` | the cmd 35 reading as labelled lines; the optional arguments are a one-shot exposure |
+
+Gain is the `as7341_gain_t` ordinal (0 = 0.5×, 1 = 1×, … 4 = 8×). `set_spec_exp`
+accepts 0.5× through 8×. In the 2026-12-02 lamp run, these gain settings stayed
+within 3 % of the 2× PAR reading. Gains above 8× are available for one-shot
+characterization through command 35 and `get_spec_raw`, up to 512× (ordinal 10).
+One-shot exposures apply to a single reading and are never saved.
+The lamp run measured 3.2 % less PAR at 16×. At 512× some channels saturated.
+The channels that stayed below saturation gave an estimated 10 % shortfall in
+gain-normalized counts relative to 2×.
+See [the lamp results](plans/HW_CONFORMANCE.md#7-re-verification-log-changes-that-require-re-running-this-gate).
+
+ATIME accepts 0–255 and ASTEP accepts 0–65534. The product `(atime+1)·(astep+1)`
+must be 1000–360000 steps inclusive, or 2.78 ms to about 1 s per bank. The same
+commands are available in the JSON envelope, which returns structured fields
+and error codes. An omitted exposure in `get_spec_raw` uses the saved setting.
+If an exposure is supplied, pass exactly three numbers. A malformed exposure
+returns a reading at the saved setting with flag bit 4 set.
+End text exposure arguments with LF, CR or CRLF. A gap longer than 200 ms
+within the arguments rejects the request and leaves the saved exposure intact.
+See [the command 35 request and reply layout](plans/HW_CONFORMANCE.md#6-reference--get_spec_raw-cmd-35-payload-layout).
+
+Binary command 31 and text/JSON `PAR` / `get_par` always measure at the
+default 2× / ATIME 99 / ASTEP 499 (139 ms), whatever is stored: their integer
+weights and `spec_coef` were fitted there, and deployed Ambytes cannot be told
+about any other exposure. If the sensor acquisition fails, these endpoints return
+ten zero counts and zero PAR. The legacy reply has no fault flag.
+
 Binary command 6 retains its deployed silent acknowledgement contract: it
 always returns `ESP_CMD_DONE` followed by `ESP_CMD_END`, with no payload or
 success/failure status byte. Acquisition, sensor, timeout, validation, or NVS
@@ -285,10 +324,9 @@ Host-side unit tests under [`test/adpd6000/`](test/adpd6000/) and
 [`test/calibration/`](test/calibration/) verify the transport boundary and
 baseline math, including legacy defaults and saturating subtraction. Run them
 before approving a release candidate; PR CI compiles both with C++11 and treats
-all warnings as errors. Release automation policy is covered by
-[`test/release_process/`](test/release_process/) and the staged-draft procedure
-is documented in [`plans/RELEASE_PROCESS.md`](plans/RELEASE_PROCESS.md).
-Hardware remains the release-quality regression gate for transport and
+all warnings as errors. Merging a PR publishes a release when its title calls
+for one (`feat` → minor, `fix`/`perf` → patch), using the firmware that PR's CI
+built. Hardware remains the release-quality regression gate for transport and
 measurement changes.
 
 Any change touching the binary adapter, FSM framing, or first-byte router must

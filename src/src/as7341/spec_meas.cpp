@@ -36,18 +36,16 @@ void AS_LED_Current(uint16_t current){
 	
 
 void AS_all_channel(uint16_t T1, uint16_t T2, uint16_t *spec){
-    if (!as7341_setup){
-         check_AS7341();
+    if (!as7341_setup && !check_AS7341()) {
+        memset(spec, 0, 12 * sizeof(*spec));
+        return;
     }
-    //(T1 + 1) * (T2 + 1) * 2.78 / 1000
-
-    as7341.setATIME(T1);
-    as7341.setASTEP(T2);
-    as7341.setGain(AS7341_GAIN_2X);
-
-    if (!as7341.readAllChannels(spec)){
+    if (!as7341.enableSpectralMeasurement(false) || !as7341.setATIME(T1) ||
+        !as7341.setASTEP(T2) || !as7341.setGain(AS7341_GAIN_2X) ||
+        !as7341.readAllChannels(spec)) {
+        memset(spec, 0, 12 * sizeof(*spec));
         Serial.println("Error reading all channels!");
-    }    
+    }
 }
 
 void AS_all_channel(uint16_t T1, uint16_t T2){
@@ -109,7 +107,7 @@ void AS_all_channel(uint16_t T1, uint16_t T2){
 //     uint16_t ir = (spec[5] + spec[11])/16;
 //     uint16_t clear = (spec[4] + spec[10])/8;
     
-//     par = spec[0] * PAR_COE1 + spec[1] * PAR_COE2 + spec[2] * PAR_COE3 + spec[3] * PAR_COE4 +  spec[6] * PAR_COE5 + spec[7] * PAR_COE6 + \
+//     par = spec[0] * PAR_COE1 + spec[1] * PAR_COE2 + spec[2] * PAR_COE3 + spec[3] * PAR_COE4 +  spec[6] * PAR_COE5 + spec[7] * PAR_COE6 +
 //             spec[8] * PAR_COE7 + spec[9] * PAR_COE8 + clear * PAR_COE9 + ir * PAR_COE10;
             
 //     return par;
@@ -130,67 +128,44 @@ void AS_all_channel(uint16_t T1, uint16_t T2){
 //     return get_PAR(spec);    
 // }
 
-/* STATUS2 (0xA3) analog-saturation bit. The digital full-scale check downstream
- * compares counts against (atime+1)*(astep+1); ASAT_ANALOG is the case that
- * check cannot see — the front end pegs before the accumulator does, so the
- * counts look plausible and are not. Read straight off the bus rather than
- * adding a method to the vendored driver. */
-#define AS7341_STATUS2_ASAT_ANALOG 0x08
-
-static bool as7341_analog_saturated(){
-    Adafruit_BusIO_Register status2_reg =
-      Adafruit_BusIO_Register(as7341.i2c_dev, AS7341_STATUS2);
-    uint8_t status2 = 0;
-    if (!status2_reg.read(&status2)) return false;
-    return (status2 & AS7341_STATUS2_ASAT_ANALOG) != 0;
-}
-
-/* Returns false if either bank's I2C read failed. Both results used to be
- * discarded — the second assignment overwrote the first and nothing was ever
- * tested — which left a dead bus indistinguishable from a dark reading. That
- * matters more now: cmd 35 divides by gain and integration time, so junk counts
- * come out amplified rather than obviously zero. */
-bool dual_exposure(as7341_gain_t gain1,as7341_gain_t gain2, uint16_t readings_buffer[],
-                   bool *analog_saturated = nullptr){
-    if (!as7341_setup){
-        check_AS7341();
+/* Both banks, SMUX transfers and any reinitialization share 3 s of the
+ * gateway's 5 s exchange. This leaves wake, UART and the last bounded Wire
+ * transaction outside the polling budget. Each bank also has its own shorter
+ * data-ready wait for the usual 139 ms exposure. */
+static bool dual_exposure(uint8_t atime, uint16_t astep, as7341_gain_t gain,
+                          uint16_t readings[], bool &analog_saturated) {
+    const uint32_t deadline = millis() + 3000U;
+    const uint32_t bank_wait_ms =
+        (uint32_t)(2.0f * ambit_calibration::spec_tint_ms(atime, astep)) + 100U;
+    if (!as7341_setup && !check_AS7341()) return false;
+    for (uint8_t bank = 0; bank < 2; ++bank) {
+        // setSMUXLowChannels first clears SP_EN. Exposure registers may only
+        // change with the ADC stopped; both banks use the same exposure.
+        if (!as7341.setSMUXLowChannels(bank == 0, deadline)) return false;
+        if (bank == 0) {
+            if (!as7341_before_deadline(deadline) || !as7341.setATIME(atime) ||
+                !as7341_before_deadline(deadline) || !as7341.setASTEP(astep) ||
+                !as7341_before_deadline(deadline) || !as7341.setGain(gain)) return false;
+        }
+        if (!as7341_before_deadline(deadline) || !as7341.enableSpectralMeasurement(true))
+            return false;
+        const uint32_t now = millis();
+        const int32_t remaining = (int32_t)(deadline - now);
+        if (remaining <= 0) return false;
+        const uint32_t wait_ms = (uint32_t)remaining < bank_wait_ms ? (uint32_t)remaining : bank_wait_ms;
+        const uint32_t bank_deadline = now + wait_ms;
+        if (!as7341.readSpectralBank(readings + 6 * bank, analog_saturated, &bank_deadline))
+            return false;
     }
-
-
-    as7341.setATIME(SPEC_ATIME);
-    as7341.setASTEP(SPEC_ASTEP);
-    as7341.setGain(gain1);
-
-    as7341.setSMUXLowChannels(true);        // Configure SMUX to read low channels
-    as7341.enableSpectralMeasurement(true); // Start integration
-    as7341.delayForData(0);                 // I'll wait for you for all time
-
-    Adafruit_BusIO_Register channel_data_reg =
-      Adafruit_BusIO_Register(as7341.i2c_dev, AS7341_CH0_DATA_L, 2);
-    bool low_success = channel_data_reg.read((uint8_t *)readings_buffer, 12);
-    // Sampled per bank, while the flag still refers to the integration just read.
-    bool saturated = as7341_analog_saturated();
-
-    as7341.setGain(gain2);
-    as7341.setSMUXLowChannels(false);        // Configure SMUX to read low channels
-    as7341.enableSpectralMeasurement(true); // Start integration
-    as7341.delayForData(0);                 // I'll wait for you for all time
-
-    const bool high_success = channel_data_reg.read((uint8_t *)&readings_buffer[6], 12);
-    saturated = saturated || as7341_analog_saturated();
-
-    if (analog_saturated != nullptr) *analog_saturated = saturated;
-    return low_success && high_success;
+    return true;
 }
 
 void cali_PAR(){
-    if (!as7341_setup){
-        check_AS7341();
-    }
     uint16_t spec[12];
     uint16_t calc_spec[10];
-
-    dual_exposure(AS7341_GAIN_8X, AS7341_GAIN_8X, spec);
+    bool saturated = false;
+    if (!dual_exposure(ambit_calibration::SPEC_DEFAULT_ATIME, ambit_calibration::SPEC_DEFAULT_ASTEP,
+                       AS7341_GAIN_8X, spec, saturated)) return;
 
     calc_spec[0] = spec[0] * Spec_COE1;
     calc_spec[1] = spec[1] * Spec_COE2;
@@ -225,41 +200,84 @@ static const uint8_t SPEC_WEIGHT[10] = {
     Spec_COE1, Spec_COE2, Spec_COE3, Spec_COE4, Spec_COE5,
     Spec_COE6, Spec_COE7, Spec_COE8, Spec_COE9, 1};
 
-/* Unscaled acquisition. This is where PAR is actually computed, deliberately
- * from the raw counts in a uint32 accumulator: the weighted sum peaks at
- * 50000 * 73 = 3.65e6, which the old float accumulator handled fine but the
- * uint16 calc_spec[] it summed did not — a wrapped channel used to drag PAR
- * down with it. Sum, coefficients and operation order are otherwise unchanged,
- * so PAR is bit-identical to the pre-fix value whenever nothing overflowed. */
-double get_PAR_raw(spec_raw_t *out){
-    if (!as7341_setup){
-        check_AS7341();
-    }
+/* The exposure cmd 35 and its mirrors use. Starts at the default; nvs1 adopts
+ * the stored value at boot. */
+static ambit_calibration::SpecExposure spec_exposure_current =
+    ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+
+ambit_calibration::SpecExposure spec_exposure_get(){
+    return spec_exposure_current;
+}
+
+/* Held to the configured bound (8x at most), so neither the setter, the NVS
+ * loader nor a future autogain can leave a gain the tier-1 chain is not
+ * accurate at. One-shots never come through here. */
+bool spec_exposure_set(const ambit_calibration::SpecExposure &exposure){
+    if (!ambit_calibration::valid_configured_spec_exposure(exposure)) return false;
+    spec_exposure_current = exposure;
+    return true;
+}
+
+/* The single source for the cmd 35 header: the exposure programmed into the chip
+ * and the exposure written into `out` are the same argument. Before this, the
+ * header was filled from constants separately from the values dual_exposure()
+ * programmed, and changing one without the other would have made the firmware
+ * and the host's recompute divide by the same wrong gain, so the check passed. */
+bool spec_acquire(const ambit_calibration::SpecExposure &requested, spec_raw_t *out){
+    /* Every caller passes a validated exposure. This only stops a future caller
+     * from programming a reserved ASTEP or an over-long integration, and stays
+     * honest on the wire because `out` reports what was actually programmed. */
+    const ambit_calibration::SpecExposure exposure =
+        ambit_calibration::valid_spec_exposure(requested)
+            ? requested : ambit_calibration::SPEC_EXPOSURE_DEFAULT;
+
     uint16_t spec[12] = {0};
-    float calc_par = 0;
     bool analog_saturated = false;
+    const as7341_gain_t gain = (as7341_gain_t) exposure.gain;
+    const bool ok = dual_exposure(exposure.atime, exposure.astep, gain,
+                                  spec, analog_saturated);
 
-    const bool ok = dual_exposure(AS7341_GAIN_2X, AS7341_GAIN_2X, spec, &analog_saturated);
-
-    out->atime = SPEC_ATIME;
-    out->astep = SPEC_ASTEP;
-    out->gain_low = AS7341_GAIN_2X;
-    out->gain_high = AS7341_GAIN_2X;
+    out->atime = exposure.atime;
+    out->astep = exposure.astep;
+    out->gain_low = exposure.gain;
+    out->gain_high = exposure.gain;
     out->sat_mask = 0;
-    out->analog_saturated = analog_saturated;
+    out->analog_saturated = ok && analog_saturated;
     out->fault = !ok;
 
-    /* From the reported exposure, not SPEC_FULL_SCALE: the macro is only correct
-     * while ATIME/ASTEP stay pinned, and reporting them exists so they need not. */
-    const uint32_t full_scale = ((uint32_t) out->atime + 1U) * ((uint32_t) out->astep + 1U);
+    if (!ok) {
+        // Discard both banks. Cmd 31 has no status word; its whole-read failure
+        // result is ten zero channels and zero PAR. Cmd 35 also sets bit 3.
+        memset(out->raw, 0, sizeof(out->raw));
+        as7341_setup = false;  // re-identify and power on after a bus or sensor reset
+        return false;
+    }
 
-    uint32_t weighted_sum = 0;
-    uint32_t nir_weighted = 0;
+    // Capped at the 16-bit register; see spec_full_scale() for why the cap matters.
+    const uint32_t full_scale = ambit_calibration::spec_full_scale(out->atime, out->astep);
 
     for (uint8_t n = 0; n < 10; n++){
         const uint16_t counts = spec[SPEC_RAW_INDEX[n]];
         out->raw[n] = counts;
         if (counts >= full_scale) out->sat_mask |= (uint16_t) (1U << n);
+    }
+    return ok;
+}
+
+/* Legacy PAR, computed deliberately from the raw counts in a uint32
+ * accumulator: the weighted sum peaks at 50000 * 73 = 3.65e6, which the old
+ * float accumulator handled fine but the uint16 calc_spec[] it summed did not;
+ * a wrapped channel used to drag PAR down with it. Sum, coefficients and
+ * operation order are otherwise unchanged, so PAR is bit-identical to the
+ * pre-fix value whenever nothing overflowed. Only meaningful for counts taken
+ * at SPEC_EXPOSURE_DEFAULT: nothing here divides by gain or integration time. */
+static double legacy_par(const spec_raw_t &raw){
+    float calc_par = 0;
+    uint32_t weighted_sum = 0;
+    uint32_t nir_weighted = 0;
+
+    for (uint8_t n = 0; n < 10; n++){
+        const uint16_t counts = raw.raw[n];
         if (n < 8) weighted_sum += (uint32_t) counts * SPEC_WEIGHT[n];
         else if (n == 8) nir_weighted = (uint32_t) counts * SPEC_WEIGHT[n];
     }
@@ -275,10 +293,20 @@ double get_PAR_raw(spec_raw_t *out){
  * bright-light reading looked like a dark one. Saturate instead: a pegged 65535
  * is monotonic and visibly at the rail, and it cannot be mistaken for darkness.
  * The returned PAR comes from the unclamped counts, so it stays correct past the
- * point where these words peg. Hosts wanting unclamped data use cmd 35. */
+ * point where these words peg. Hosts wanting unclamped data use cmd 35.
+ *
+ * Always measured at SPEC_EXPOSURE_DEFAULT, whatever exposure is configured:
+ * the integer weights were fitted there, cmd 31 is frozen against deployed
+ * Ambytes that cannot be told about any other exposure, and spec_coef was
+ * calibrated against exactly these numbers. dual_exposure() programs the chip
+ * on every read, so nothing needs restoring afterwards. */
 double get_PAR(uint16_t *calc_spec){
     spec_raw_t raw;
-    const double par = get_PAR_raw(&raw);
+    if (!spec_acquire(ambit_calibration::SPEC_EXPOSURE_DEFAULT, &raw)) {
+        memset(calc_spec, 0, sizeof(raw.raw));
+        return 0.0;
+    }
+    const double par = legacy_par(raw);
 
     for (uint8_t n = 0; n < 10; n++){
         const uint32_t scaled = (uint32_t) raw.raw[n] * SPEC_WEIGHT[n];

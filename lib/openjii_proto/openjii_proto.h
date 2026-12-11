@@ -34,9 +34,10 @@ namespace ojii {
 
 // Snapshot handler: populate `root` as this command's command-as-root payload
 // (§2.1). `args` is the comma-separated remainder after the command name
-// ("set_currents,1,2,3" -> "1,2,3"; "" if none). On error set root["error"]
-// to a §9 code (the framework still serialises whatever the handler produced).
-using SnapshotFn = void (*)(const String& args, JsonVariant root);
+// ("set_currents,1,2,3" -> "1,2,3"). A null JsonString means arguments were
+// omitted; a supplied empty or non-string value arrives as an empty string.
+// On error set root["error"] to a §9 code.
+using SnapshotFn = void (*)(JsonString args, JsonVariant root);
 
 // Stream/measurement handler: write ONE well-formed JSON value directly to `out`
 // (for commands whose output is too large to buffer as a tree, e.g. a run). In an
@@ -59,7 +60,8 @@ void on_stream(const char* name, StreamFn fn);
 void identity(const Identity& id);
 
 // Drive the protocol: consume available bytes from `io`, and when a full request
-// is framed, dispatch it and write the response to `io`. Call every loop().
+// is framed, dispatch it and write the response to `io`. Return after a complete
+// JSON request so the router can inspect the next frame. Call every loop().
 void poll(Stream& io);
 
 // True while a request is mid-frame (mode locked or bytes buffered). While busy,

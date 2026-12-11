@@ -1,0 +1,17 @@
+AD81 on channel 2, decoded bench captures
+Released v1.4.0 and the PR firmware, using the same Ambyte UART driver
+
+Mode-0 request       A0 23 00 00 00 00 00 00 00
+Cmd 35, both images  A1 + 80 payload bytes + F0
+Bytes 0 to 5         01 63 02 02 F3 01
+Cmd 31, both images  A1 + 24 payload bytes + F0
+Trace checksums      8 arrays for cmd 20, 10 for cmd 21
+
+One-shot, 2.78 ms per bank     51.6 ms on the wire
+One-shot, 1000.8 ms per bank   2048.3 ms on the wire
+
+Temporary fault firmware, elapsed time at the gateway
+High bank never ready       3.17 s   flags 0x000a   all ten raw counts zero
+High-bank I2C NACK          0.32 s   flags 0x000a   all ten raw counts zero
+Cmd 31 on the same fault    ten zero words, PAR 0.00
+Following healthy exposure  fault bit clear

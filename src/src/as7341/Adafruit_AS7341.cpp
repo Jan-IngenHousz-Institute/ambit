@@ -55,7 +55,7 @@ bool Adafruit_AS7341::begin(uint8_t i2c_address, TwoWire *wire,
 
   i2c_dev = new Adafruit_I2CDevice(i2c_address, wire);
 
-  if (!i2c_dev->begin()) {
+  if (!i2c_dev || !i2c_dev->begin()) {
     return false;
   }
 
@@ -66,18 +66,18 @@ bool Adafruit_AS7341::begin(uint8_t i2c_address, TwoWire *wire,
  *   @param sensor_id Optional unique ID for the sensor set
  *   @returns True if chip identified and initialized
  */
-bool Adafruit_AS7341::_init(int32_t sensor_id) {
+bool Adafruit_AS7341::_init(int32_t /*sensor_id*/) {
 
   Adafruit_BusIO_Register chip_id =
       Adafruit_BusIO_Register(i2c_dev, AS7341_WHOAMI);
 
   // make sure we're talking to the right chip
-  if ((chip_id.read() & 0xFC) != (AS7341_CHIP_ID << 2)) {
+  uint8_t id;
+  if (!chip_id.read(&id) || (id & 0xFC) != (AS7341_CHIP_ID << 2)) {
     return false;
   }
 
-  powerEnable(true);
-  return true;
+  return powerEnable(true);
 }
 
 /********************* EXAMPLE EXTRACTS **************/
@@ -123,27 +123,18 @@ uint16_t Adafruit_AS7341::getChannel(as7341_color_channel_t channel) {
  * @brief fills the provided buffer with the current measurements for Spectral
  * channels F1-8, Clear and NIR
  *
- * @param readings_buffer Pointer to a buffer of length 10 or more to fill with
+ * @param readings_buffer Pointer to a buffer of length 12 or more to fill with
  * sensor data
  * @return true: success false: failure
  */
 bool Adafruit_AS7341::readAllChannels(uint16_t *readings_buffer) {
-
-  setSMUXLowChannels(true);        // Configure SMUX to read low channels
-  enableSpectralMeasurement(true); // Start integration
-  delayForData(0);                 // I'll wait for you for all time
-
-  Adafruit_BusIO_Register channel_data_reg =
-      Adafruit_BusIO_Register(i2c_dev, AS7341_CH0_DATA_L, 2);
-
-  bool low_success = channel_data_reg.read((uint8_t *)readings_buffer, 12);
-
-  setSMUXLowChannels(false);       // Configure SMUX to read high channels
-  enableSpectralMeasurement(true); // Start integration
-  delayForData(0);                 // I'll wait for you for all time
-
-  return low_success &&
-         channel_data_reg.read((uint8_t *)&readings_buffer[6], 12);
+  bool analog_saturated = false;
+  for (uint8_t bank = 0; bank < 2; ++bank) {
+    if (!setSMUXLowChannels(bank == 0) || !enableSpectralMeasurement(true) ||
+        !readSpectralBank(readings_buffer + 6 * bank, analog_saturated, nullptr))
+      return false;
+  }
+  return true;
 }
 
 /**
@@ -226,30 +217,15 @@ bool Adafruit_AS7341::getAllChannels(uint16_t *readings_buffer) {
 /**
  * @brief Delay while waiting for data, with option to time out and recover
  *
- * @param waitTime the maximum amount of time to wait
- * @return none
+ * @param waitTime Maximum milliseconds to wait. Zero waits for a conversion
+ *                 of any duration as long as STATUS2 remains readable.
+ * @return true when data is ready, false on I2C failure or timeout
  */
-void Adafruit_AS7341::delayForData(int waitTime) {
-  if (waitTime == 0) // Wait forever
-  {
-    while (!getIsDataReady()) {
-      delay(1);
-    }
-    return;
-  }
-  if (waitTime > 0) // Wait for that many milliseconds
-  {
-    uint32_t elapsedMillis = 0;
-    while (!getIsDataReady() && elapsedMillis < waitTime) {
-      delay(1);
-      elapsedMillis++;
-    }
-    return;
-  }
-  if (waitTime < 0) {
-    // For future use?
-    return;
-  }
+bool Adafruit_AS7341::delayForData(int waitTime) {
+  if (waitTime < 0) return false;
+  uint8_t status;
+  const uint32_t deadline = millis() + (uint32_t)waitTime;
+  return waitForData(status, waitTime ? &deadline : nullptr);
 }
 
 /**
@@ -261,15 +237,20 @@ bool Adafruit_AS7341::readAllChannels(void) {
   return readAllChannels(_channel_readings);
 }
 
-void Adafruit_AS7341::setSMUXLowChannels(bool f1_f4) {
-  enableSpectralMeasurement(false);
-  setSMUXCommand(AS7341_SMUX_CMD_WRITE);
-  if (f1_f4) {
-    setup_F1F4_Clear_NIR();
-  } else {
-    setup_F5F8_Clear_NIR();
-  }
-  enableSMUX();
+// BusIO's value-returning read uses 0xffffffff on error. Keep the read
+// acknowledgement when changing ENABLE or CFG6 so a NACK cannot set other bits.
+static bool updateBits(Adafruit_I2CDevice *dev, uint8_t addr, uint8_t mask, uint8_t value) {
+  Adafruit_BusIO_Register reg(dev, addr);
+  uint8_t old;
+  return reg.read(&old) && reg.write((old & ~mask) | (value & mask));
+}
+
+bool Adafruit_AS7341::setSMUXLowChannels(bool low, uint32_t deadline) {
+  if (!as7341_before_deadline(deadline) || !enableSpectralMeasurement(false) ||
+      !as7341_before_deadline(deadline) || !setSMUXCommand(AS7341_SMUX_CMD_WRITE) ||
+      !as7341_before_deadline(deadline)) return false;
+  const bool mapped = low ? setup_F1F4_Clear_NIR() : setup_F5F8_Clear_NIR();
+  return mapped && enableSMUX(deadline);
 }
 
 /**
@@ -277,12 +258,8 @@ void Adafruit_AS7341::setSMUXLowChannels(bool f1_f4) {
  *
  * @param enable_power true: on false: off
  */
-void Adafruit_AS7341::powerEnable(bool enable_power) {
-  Adafruit_BusIO_Register enable_reg =
-      Adafruit_BusIO_Register(i2c_dev, AS7341_ENABLE);
-  Adafruit_BusIO_RegisterBits pon_en =
-      Adafruit_BusIO_RegisterBits(&enable_reg, 1, 0);
-  pon_en.write(enable_power);
+bool Adafruit_AS7341::powerEnable(bool enable_power) {
+  return updateBits(i2c_dev, AS7341_ENABLE, 0x01, enable_power ? 0x01 : 0);
 }
 
 /**
@@ -303,34 +280,49 @@ void Adafruit_AS7341::disableAll(void) {
  * @return true: success false: failure
  */
 bool Adafruit_AS7341::enableSpectralMeasurement(bool enable_measurement) {
-
-  Adafruit_BusIO_Register enable_reg =
-      Adafruit_BusIO_Register(i2c_dev, AS7341_ENABLE);
-
-  Adafruit_BusIO_RegisterBits spec_enable_bit =
-      Adafruit_BusIO_RegisterBits(&enable_reg, 1, 1);
-  return spec_enable_bit.write(enable_measurement);
+  return updateBits(i2c_dev, AS7341_ENABLE, 0x02, enable_measurement ? 0x02 : 0);
 }
 
-bool Adafruit_AS7341::enableSMUX(void) {
-
-  Adafruit_BusIO_Register enable_reg =
-      Adafruit_BusIO_Register(i2c_dev, AS7341_ENABLE);
-  Adafruit_BusIO_RegisterBits smux_enable_bit =
-      Adafruit_BusIO_RegisterBits(&enable_reg, 1, 4);
-  bool success = smux_enable_bit.write(true);
-
-  int timeOut = 1000; // Arbitrary value, but if it takes 1000 milliseconds then
-                      // something is wrong
-  int count = 0;
-  while (smux_enable_bit.read() && count < timeOut) {
-    delay(1);
-    count++;
-  }
-  if (count >= timeOut)
+bool Adafruit_AS7341::enableSMUX(uint32_t deadline) {
+  if (!as7341_before_deadline(deadline) || !updateBits(i2c_dev, AS7341_ENABLE, 0x10, 0x10))
     return false;
-  else
-    return success;
+
+  Adafruit_BusIO_Register enable(i2c_dev, AS7341_ENABLE);
+  const uint32_t start = millis();
+  while (as7341_before_deadline(deadline) && (uint32_t)(millis() - start) < 1000U) {
+    uint8_t value;
+    if (!enable.read(&value)) return false;
+    if (!(value & 0x10))
+      return as7341_before_deadline(deadline) && (uint32_t)(millis() - start) < 1000U;
+    delay(1);
+  }
+  return false;
+}
+
+bool Adafruit_AS7341::waitForData(uint8_t &status, const uint32_t *deadline) {
+  Adafruit_BusIO_Register status2(i2c_dev, AS7341_STATUS2);
+  while (!deadline || as7341_before_deadline(*deadline)) {
+    if (!status2.read(&status)) return false;
+    if (status & 0x40) return !deadline || as7341_before_deadline(*deadline); // AVALID
+    delay(1);
+  }
+  return false;
+}
+
+bool Adafruit_AS7341::readSpectralBank(uint16_t *readings, bool &analog_saturated,
+                                      const uint32_t *deadline) {
+  uint8_t status;
+  if (!waitForData(status, deadline)) return false;
+  // AS7341 DS000504: reading ASTATUS latches all six little-endian ADCs.
+  Adafruit_BusIO_Register astatus(i2c_dev, AS7341_ASTATUS_);
+  uint8_t data[13];
+  if (!astatus.read(data, sizeof(data)) || (deadline && !as7341_before_deadline(*deadline)))
+    return false;
+  for (uint8_t i = 0; i < 6; ++i) {
+    readings[i] = data[1 + 2 * i] | ((uint16_t)data[2 + 2 * i] << 8);
+  }
+  analog_saturated |= (status & 0x08) != 0; // ASAT_ANALOG, distinct from digital
+  return true;
 }
 
 bool Adafruit_AS7341::enableFlickerDetection(bool enable_fd) {
@@ -434,12 +426,7 @@ bool Adafruit_AS7341::setGPIOValue(bool gpio_high) {
 }
 
 bool Adafruit_AS7341::setSMUXCommand(as7341_smux_cmd_t command) {
-  Adafruit_BusIO_Register cfg6_reg =
-      Adafruit_BusIO_Register(i2c_dev, AS7341_CFG6);
-  Adafruit_BusIO_RegisterBits smux_command_bits =
-      Adafruit_BusIO_RegisterBits(&cfg6_reg, 2, 3);
-
-  return smux_command_bits.write(command);
+  return updateBits(i2c_dev, AS7341_CFG6, 0x18, (uint8_t)command << 3);
 }
 
 /**
@@ -720,70 +707,37 @@ bool Adafruit_AS7341::spectralHighTriggered(void) {
 bool Adafruit_AS7341::getIsDataReady() {
   Adafruit_BusIO_Register status2_reg =
       Adafruit_BusIO_Register(i2c_dev, AS7341_STATUS2);
-  Adafruit_BusIO_RegisterBits avalid_bit =
-      Adafruit_BusIO_RegisterBits(&status2_reg, 1, 6);
 
-  return avalid_bit.read();
+  uint8_t status;
+  return status2_reg.read(&status) && (status & 0x40);
 }
 
 /**
  * @brief Configure SMUX for sensors F1-4, Clear and NIR
  *
  */
-void Adafruit_AS7341::setup_F1F4_Clear_NIR() {
-  // SMUX Config for F1,F2,F3,F4,NIR,Clear
-  writeRegister(byte(0x00), byte(0x30)); // F3 left set to ADC2
-  writeRegister(byte(0x01), byte(0x01)); // F1 left set to ADC0
-  writeRegister(byte(0x02), byte(0x00)); // Reserved or disabled
-  writeRegister(byte(0x03), byte(0x00)); // F8 left disabled
-  writeRegister(byte(0x04), byte(0x00)); // F6 left disabled
-  writeRegister(
-      byte(0x05),
-      byte(0x42)); // F4 left connected to ADC3/f2 left connected to ADC1
-  writeRegister(byte(0x06), byte(0x00)); // F5 left disbled
-  writeRegister(byte(0x07), byte(0x00)); // F7 left disbled
-  writeRegister(byte(0x08), byte(0x50)); // CLEAR connected to ADC4
-  writeRegister(byte(0x09), byte(0x00)); // F5 right disabled
-  writeRegister(byte(0x0A), byte(0x00)); // F7 right disabled
-  writeRegister(byte(0x0B), byte(0x00)); // Reserved or disabled
-  writeRegister(byte(0x0C), byte(0x20)); // F2 right connected to ADC1
-  writeRegister(byte(0x0D), byte(0x04)); // F4 right connected to ADC3
-  writeRegister(byte(0x0E), byte(0x00)); // F6/F8 right disabled
-  writeRegister(byte(0x0F), byte(0x30)); // F3 right connected to AD2
-  writeRegister(byte(0x10), byte(0x01)); // F1 right connected to AD0
-  writeRegister(byte(0x11), byte(0x50)); // CLEAR right connected to AD4
-  writeRegister(byte(0x12), byte(0x00)); // Reserved or disabled
-  writeRegister(byte(0x13), byte(0x06)); // NIR connected to ADC5
+bool Adafruit_AS7341::setup_F1F4_Clear_NIR() {
+  // SMUX RAM 0x00..0x13 auto-increments in one I2C transaction.
+  uint8_t map[] = {
+      0x30, 0x01, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x50, 0x00,
+      0x00, 0x00, 0x20, 0x04, 0x00, 0x30, 0x01, 0x50, 0x00, 0x06
+  };
+  Adafruit_BusIO_Register ram(i2c_dev, 0x00);
+  return ram.write(map, sizeof(map));
 }
 
 /**
  * @brief Configure SMUX for sensors F5-8, Clear and NIR
  *
  */
-void Adafruit_AS7341::setup_F5F8_Clear_NIR() {
-  // SMUX Config for F5,F6,F7,F8,NIR,Clear
-  writeRegister(byte(0x00), byte(0x00)); // F3 left disable
-  writeRegister(byte(0x01), byte(0x00)); // F1 left disable
-  writeRegister(byte(0x02), byte(0x00)); // reserved/disable
-  writeRegister(byte(0x03), byte(0x40)); // F8 left connected to ADC3
-  writeRegister(byte(0x04), byte(0x02)); // F6 left connected to ADC1
-  writeRegister(byte(0x05), byte(0x00)); // F4/ F2 disabled
-  writeRegister(byte(0x06), byte(0x10)); // F5 left connected to ADC0
-  writeRegister(byte(0x07), byte(0x03)); // F7 left connected to ADC2
-  writeRegister(byte(0x08), byte(0x50)); // CLEAR Connected to ADC4
-  writeRegister(byte(0x09), byte(0x10)); // F5 right connected to ADC0
-  writeRegister(byte(0x0A), byte(0x03)); // F7 right connected to ADC2
-  writeRegister(byte(0x0B), byte(0x00)); // Reserved or disabled
-  writeRegister(byte(0x0C), byte(0x00)); // F2 right disabled
-  writeRegister(byte(0x0D), byte(0x00)); // F4 right disabled
-  writeRegister(
-      byte(0x0E),
-      byte(0x24)); // F8 right connected to ADC2/ F6 right connected to ADC1
-  writeRegister(byte(0x0F), byte(0x00)); // F3 right disabled
-  writeRegister(byte(0x10), byte(0x00)); // F1 right disabled
-  writeRegister(byte(0x11), byte(0x50)); // CLEAR right connected to AD4
-  writeRegister(byte(0x12), byte(0x00)); // Reserved or disabled
-  writeRegister(byte(0x13), byte(0x06)); // NIR connected to ADC5
+bool Adafruit_AS7341::setup_F5F8_Clear_NIR() {
+  // SMUX RAM 0x00..0x13 auto-increments in one I2C transaction.
+  uint8_t map[] = {
+      0x00, 0x00, 0x00, 0x40, 0x02, 0x00, 0x10, 0x03, 0x50, 0x10,
+      0x03, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x50, 0x00, 0x06
+  };
+  Adafruit_BusIO_Register ram(i2c_dev, 0x00);
+  return ram.write(map, sizeof(map));
 }
 
 /**
