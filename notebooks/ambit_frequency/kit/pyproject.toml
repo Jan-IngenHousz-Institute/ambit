@@ -1,0 +1,20 @@
+# The AMBIT kit's Python environment (kit.py + the notebook). uv.lock pins every package, so a
+# collaborator's numbers come from the same code as ours; START.bat runs `uv run --frozen`.
+# Regenerate the lock after changing this file: `uv lock` in this folder.
+[project]
+name = "ambit-kit"
+version = "0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "numpy",
+    "matplotlib",
+    "pyserial",
+    # The esptool release PlatformIO's tool-esptoolpy wraps (2.40900 = esptool 4.9.0): the one
+    # that flashes this board with `pio run -t upload`.
+    "esptool==4.9.0",
+    "notebook",
+    "ipykernel",
+]
+
+[tool.uv]
+package = false

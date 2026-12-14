@@ -10,3 +10,5 @@ graphify-out/
 data/
 __pycache__/
 *.py[cod]
+# kits built by notebooks/ambit_frequency/kit/build_kit.py
+dist/
